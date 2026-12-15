@@ -27,7 +27,7 @@ import { fs, path } from 'zx';
 import type { AuditSession } from '../../audit/index.js';
 import { isLoggableAgentName, type SafeErrorDetails, safeErrorFromUnknown } from '../../audit/safe-fields.js';
 import { BASH_TIMEOUT_EXTENSION_DIR, deliverablesDir } from '../../paths.js';
-import { isRetryableFailure, PentestError } from '../../services/error-handling.js';
+import { isRetryableFailure } from '../../services/error-handling.js';
 import { AGENT_VALIDATORS } from '../../session-manager.js';
 import type { ActivityLogger } from '../../types/activity-logger.js';
 import { isBrowserAgent } from '../../utils/browser-agents.js';
@@ -45,12 +45,13 @@ import {
 import { createProgressManager } from '../progress-manager.js';
 import type { CapturedSubmitTool } from '../submit-tool.js';
 import { permissionSystemConfigExists, permissionSystemPackageDir } from './permission-system.js';
-import { PI_RETRY_SETTINGS } from './retry-settings.js';
+import { PI_AGENT_RETRY_SETTINGS } from './retry-settings.js';
+import { NO_RUN_FAILURE, type RunFailure, trackRunFailure } from './run-failure.js';
 import { createGlobTool, createTodoWriteTool } from './session-tools.js';
 import { createTaskTool } from './task-tool.js';
 import { PI_THINKING_LEVEL } from './thinking-level.js';
 import { TraceEmitter } from './trace-emitter.js';
-import { providerTurnError, type SafeProviderTurnDetails, safeProviderTurnDetails } from './turn-error.js';
+import type { SafeProviderTurnDetails } from './turn-error.js';
 
 declare global {
   var SHANNON_DISABLE_LOADER: boolean | undefined;
@@ -312,10 +313,9 @@ export async function runPiPrompt(
   const tools = [...BUILTIN_TOOLS, ...customTools.map((t) => t.name)];
 
   let turnCount = 0;
-  let pendingError: PentestError | null = null;
-  // Bounded, non-sensitive facts about the failed turn, captured alongside pendingError so the
+  // The error the run reports, plus bounded, non-sensitive facts about the failed turn so the
   // error log can distinguish a safeguard/refusal from a transport or tool-call lifecycle fault.
-  let pendingProviderDetails: SafeProviderTurnDetails | null = null;
+  let runFailure: RunFailure = NO_RUN_FAILURE;
   // Declared out here so the catch can bill spend accrued before a failure.
   let session: AgentSession | undefined;
 
@@ -338,10 +338,10 @@ export async function runPiPrompt(
       customTools,
       modelRuntime: selection.modelRuntime,
       sessionManager: SessionManager.inMemory(),
-      // Temporal owns agent restarts, pi absorbs transport faults (see
-      // PI_RETRY_SETTINGS); compaction stays on to guard against context overflow
-      // on long agent runs.
-      settingsManager: SettingsManager.inMemory({ retry: PI_RETRY_SETTINGS, compaction: { enabled: true } }),
+      // pi retries transient turn failures in-session and Temporal restarts agents
+      // that still fail (see PI_AGENT_RETRY_SETTINGS); compaction stays on to guard
+      // against context overflow on long agent runs.
+      settingsManager: SettingsManager.inMemory({ retry: PI_AGENT_RETRY_SETTINGS, compaction: { enabled: true } }),
       resourceLoader,
     }));
 
@@ -354,6 +354,7 @@ export async function runPiPrompt(
 
     // 5. Map pi events to audit logging + progress + error capture.
     session.subscribe((event: AgentSessionEvent) => {
+      runFailure = trackRunFailure(runFailure, event, selection.model.contextWindow);
       switch (event.type) {
         case 'turn_end': {
           turnCount += 1;
@@ -364,11 +365,12 @@ export async function runPiPrompt(
             outputLines(formatAssistantOutput(text, execContext, turnCount, description));
             progress.start();
           }
-          if (msg.role === 'assistant' && msg.stopReason === 'error') {
-            pendingError = pendingError ?? providerTurnError(msg, 'Agent error', selection.model.contextWindow);
-            pendingProviderDetails =
-              pendingProviderDetails ?? safeProviderTurnDetails(msg, selection.model.contextWindow);
-          }
+          break;
+        }
+        case 'auto_retry_start': {
+          progress.stop();
+          outputLines([`  Model request failed; retrying in this session (${event.attempt} of ${event.maxAttempts})`]);
+          progress.start();
           break;
         }
         case 'tool_execution_start': {
@@ -391,13 +393,6 @@ export async function runPiPrompt(
           traceEmitter?.toolEnd(event.toolCallId, event.isError);
           break;
         }
-        case 'compaction_end':
-          if (!event.aborted && !event.willRetry && event.errorMessage) {
-            pendingError =
-              pendingError ??
-              new PentestError(`Context compaction failed: ${event.errorMessage.slice(0, 200)}`, 'unknown', true);
-          }
-          break;
         default:
           break;
       }
@@ -407,7 +402,7 @@ export async function runPiPrompt(
     await session.prompt(fullPrompt);
 
     // 7. Surface any error captured during the run.
-    if (pendingError) throw pendingError;
+    if (runFailure.error) throw runFailure.error;
 
     // 8. Read usage/cost and final text.
     const usage = totalUsage(session, childUsage);
@@ -446,10 +441,10 @@ export async function runPiPrompt(
     await traceEmitter?.flush();
     progress.stop();
     outputLines(formatErrorOutput(safeError, execContext, duration, turnCount, retryable));
-    if (pendingProviderDetails) {
-      console.log(`  provider-turn: ${JSON.stringify(pendingProviderDetails)}`);
+    if (runFailure.providerDetails) {
+      console.log(`  provider-turn: ${JSON.stringify(runFailure.providerDetails)}`);
     }
-    await writeErrorLog(sourceDir, safeError, duration, turnCount, retryable, pendingProviderDetails ?? undefined);
+    await writeErrorLog(sourceDir, safeError, duration, turnCount, retryable, runFailure.providerDetails ?? undefined);
 
     // A failed agent still spent money — on its own turns and, since Shannon's
     // prompts delegate the heavy work, mostly on `task` sub-agents. Both count

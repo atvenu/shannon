@@ -26,3 +26,19 @@ export const PI_RETRY_SETTINGS = {
   enabled: false,
   provider: { maxRetries: 8, maxRetryDelayMs: 120_000 },
 } as const;
+
+/**
+ * Pentest agent sessions also turn on pi's turn retry. Provider-level retries never
+ * see an error that arrives after the response has started streaming (Bedrock's
+ * mid-stream InternalServerException, or a stream that ends without a stop
+ * reason), so without this one such error makes Temporal re-run the whole agent.
+ * pi retries only errors it classifies as transient, waiting 2s, 4s, 8s, then 16s;
+ * a turn that still fails goes to Temporal as before. The session's executor must
+ * discard a failed turn once pi retries it (see trackRunFailure).
+ */
+export const PI_AGENT_RETRY_SETTINGS = {
+  ...PI_RETRY_SETTINGS,
+  enabled: true,
+  maxRetries: 4,
+  baseDelayMs: 2_000,
+} as const;
