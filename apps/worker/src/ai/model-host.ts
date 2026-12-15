@@ -8,36 +8,38 @@ import { classifyProviderFailure } from '../services/error-handling.js';
 import type { ProviderFailure } from '../types/errors.js';
 import { type ModelSelection, resolveModelSelection } from './models.js';
 
-/** Intended cost/capability role for a model call. All roles use the run's one selected model. */
+/** Intended cost/capability role for a model call. Roles do not pick models; override keys do. */
 export type ModelRole = 'small' | 'medium' | 'large';
 
 /** Credential-preserving model selection and provider-failure classification boundary. */
 export interface ModelHost {
-  resolve(role: ModelRole): Promise<ModelSelection>;
+  /** `key` names the caller for SHANNON_AI_MODEL_OVERRIDES (e.g. `sast:review`); omit it for the scan model. */
+  resolve(role: ModelRole, key?: string): Promise<ModelSelection>;
   classify(error: unknown, contextWindow?: number): ProviderFailure;
 }
 
-export type ModelSelectionResolver = () => Promise<ModelSelection>;
+export type ModelSelectionResolver = (key?: string) => Promise<ModelSelection>;
 
 class ShannonModelHost implements ModelHost {
-  private selection: Promise<ModelSelection> | undefined;
+  private readonly selections = new Map<string | undefined, Promise<ModelSelection>>();
 
   constructor(private readonly resolver: ModelSelectionResolver) {}
 
-  // Cache only a selection that resolves. The catch clears the slot on rejection so a later
-  // attempt (a retried activity) can resolve again instead of replaying the first failure forever.
-  // The identity guard leaves a newer in-flight selection in place if one already replaced this one.
-  resolve(_role: ModelRole): Promise<ModelSelection> {
-    if (this.selection) return this.selection;
+  // Cache only a selection that resolves, one per key. The catch clears the slot on rejection so
+  // a later attempt (a retried activity) can resolve again instead of replaying the first failure
+  // forever. The identity guard leaves a newer in-flight selection in place if one replaced this one.
+  resolve(_role: ModelRole, key?: string): Promise<ModelSelection> {
+    const cached = this.selections.get(key);
+    if (cached) return cached;
 
     const selection = Promise.resolve()
-      .then(() => this.resolver())
+      .then(() => this.resolver(key))
       .catch((error: unknown) => {
-        if (this.selection === selection) this.selection = undefined;
+        if (this.selections.get(key) === selection) this.selections.delete(key);
         throw error;
       });
-    this.selection = selection;
-    return this.selection;
+    this.selections.set(key, selection);
+    return selection;
   }
 
   classify(error: unknown, contextWindow?: number): ProviderFailure {

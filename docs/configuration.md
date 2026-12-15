@@ -137,7 +137,7 @@ Every finding carries a severity, but it does not mean the same thing in each mo
 
 ### SARIF Output
 
-On exploit-mode runs Shannon writes `report.sarif` next to `Security-Assessment-Report.pdf` at the workspace root by default, for upload to GitHub code scanning or any other SARIF consumer. No configuration is needed; set `sarif: "false"` to opt out.
+On exploit-mode runs Shannon writes `report.sarif` next to `Security-Assessment-Report.pdf` at the workspace root by default, for upload to GitHub code scanning or any other SARIF consumer. No configuration is needed; set `sarif: "false"` to opt out. A copy made with `-o <dir>` is named `<workspace>-report.sarif`.
 
 ```yaml
 report:

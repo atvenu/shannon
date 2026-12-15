@@ -417,6 +417,8 @@ export interface WorkerOptions {
   authOnly?: boolean;
   validateModel?: boolean;
   piAuthHostPath?: string;
+  /** Raw decision record from ~/.shannon/approvals, passed on a resume. */
+  priorApproval?: string;
 }
 
 /**
@@ -527,6 +529,9 @@ export function spawnWorker(opts: WorkerOptions): ChildProcess {
   }
   if (opts.validateModel) {
     args.push('--validate-model');
+  }
+  if (opts.priorApproval !== undefined) {
+    args.push('--prior-approval', opts.priorApproval);
   }
 
   // Inherit stderr so `docker run` daemon errors surface to the user;

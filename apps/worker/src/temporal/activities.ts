@@ -25,7 +25,7 @@ import { writePlaywrightStealthConfig } from '../ai/playwright-config-writer.js'
 import { AuditSession } from '../audit/index.js';
 import type { ResumeAttempt } from '../audit/metrics-tracker.js';
 import type { WorkflowPhase } from '../audit/safe-fields.js';
-import { authStateFile, generateAuditPath, type SessionMetadata } from '../audit/utils.js';
+import { authStateFile, generateAuditPath, generateInternalPath, type SessionMetadata } from '../audit/utils.js';
 import type { WorkflowSummary } from '../audit/workflow-logger.js';
 import type { CheckpointContext } from '../interfaces/checkpoint-provider.js';
 import {
@@ -52,9 +52,20 @@ import {
 } from '../services/cyber-access-verification.js';
 import { classifyErrorForTemporal, PentestError } from '../services/error-handling.js';
 import { RenumberError } from '../services/exact-output-commit.js';
+import {
+  type ExploitReviewMeta,
+  filterQueueDocument,
+  partitionExclusions,
+  type ReviewFinding,
+  renderExcludedEvidenceSection,
+  renderExclusionPromptBlock,
+  renderReviewPacket,
+  toReviewFinding,
+} from '../services/exploit-approval.js';
 import { ExploitationCheckerService } from '../services/exploitation-checker.js';
+import { findingDigest } from '../services/finding-digest.js';
 import { renderFindingsFromQueues } from '../services/findings-renderer.js';
-import { executeGitCommandWithRetry } from '../services/git-manager.js';
+import { executeGitCommandWithRetry, readCommittedFile } from '../services/git-manager.js';
 import { pdfProvenanceIsCurrent } from '../services/pdf-renderer.js';
 import { runPreflightChecks } from '../services/preflight.js';
 import { formatVulnClassScope } from '../services/prompt-manager.js';
@@ -166,6 +177,15 @@ export interface ActivityInput {
   // Vuln classes whose pipeline failed. Set before the report stage on a partial run so the
   // report marks them "not assessed" instead of asserting no findings were present.
   failedClasses?: VulnClass[];
+
+  /**
+   * Finding IDs the reviewer excluded at the pre-exploitation gate. Set by the workflow from the
+   * approval it received, never read from disk, so an agent editing files cannot change it.
+   */
+  exploitExclusions?: readonly string[];
+
+  /** The reviewer's decision, carried into the final report by finalization. Workflow-owned. */
+  exploitReview?: ExploitReviewMeta;
 }
 
 /**
@@ -391,6 +411,7 @@ async function runAgentActivity(
   writeDeliverable?: (deliverablesPath: string, execution: { readonly model?: string }) => Promise<void>,
   successDisposition: 'terminal' | 'report-draft' = 'terminal',
   allowCheckpointSkip = true,
+  promptSuffix = '',
 ): Promise<AgentMetrics> {
   const { repoPath, configPath, pipelineTestingMode = false, workflowId, webUrl } = input;
 
@@ -452,6 +473,7 @@ async function runAgentActivity(
         ...(writeDeliverable && { writeDeliverable }),
         successDisposition,
         cancellationSignal: Context.current().cancellationSignal,
+        ...(promptSuffix !== '' && { promptSuffix }),
       },
       auditSession,
       logger,
@@ -654,8 +676,21 @@ async function runExploitAgentWithCollector(
   const { renderExploitDeliverable } = await import('../services/exploit-renderer.js');
 
   const dir = deliverablesDir(input.repoPath, input.deliverablesSubdir);
-  const queuePath = path.join(dir, `${vulnClass}_exploitation_queue.json`);
-  const { validIds, idToType } = await readExploitQueue(queuePath);
+  const queueFile = `${vulnClass}_exploitation_queue.json`;
+  const queuePath = path.join(dir, queueFile);
+
+  // The committed queue is the reconciled one the report reads. Start from it, so a filtered view
+  // left behind by a crash mid-run can never shrink or change what this run works from.
+  const committedQueue = await readCommittedFile(dir, queueFile);
+  if (committedQueue.state === 'present') await atomicWrite(queuePath, committedQueue.contents);
+  const queue = await readExploitQueue(queuePath);
+
+  // Reviewer exclusions come from the workflow's approval, not from disk. They are dropped from
+  // the collector's valid set (no evidence can be recorded), from the queue file the agent reads
+  // (it never sees their exploit plans), and named in the prompt.
+  const { allowed: validIds, excluded } = partitionExclusions(queue.validIds, input.exploitExclusions ?? []);
+  const idToType = new Map([...queue.idToType].filter(([id]) => validIds.has(id)));
+  const restoreQueue = excluded.length > 0 ? await writeFilteredQueue(queuePath, excluded) : undefined;
 
   const collector = createExploitCollector({ vulnClass, validIds });
 
@@ -678,13 +713,144 @@ async function runExploitAgentWithCollector(
     await atomicWrite(path.join(deliverablesPath, collectorRelPath), `${JSON.stringify(collected, null, 2)}\n`);
     logger.info(`Wrote ${collectorRelPath} with ${collected.length} collector entries`);
 
-    const markdown = renderExploitDeliverable(vulnClass, collected, idToType);
+    const markdown = renderExploitDeliverable(vulnClass, collected, idToType) + renderExcludedEvidenceSection(excluded);
     const mdPath = path.join(deliverablesPath, `${vulnClass}_exploitation_evidence.md`);
     await atomicWrite(mdPath, markdown);
     logger.info(`Wrote ${vulnClass}_exploitation_evidence.md from structured data (${markdown.length} bytes)`);
   };
 
-  return runAgentActivity(agentName, input, collector.tools, writeDeliverable);
+  try {
+    return await runAgentActivity(
+      agentName,
+      input,
+      collector.tools,
+      writeDeliverable,
+      'terminal',
+      true,
+      renderExclusionPromptBlock(excluded),
+    );
+  } finally {
+    // Exploit agents commit only their collector file, so the filtered view is never committed;
+    // putting the full queue back keeps the working tree matching the committed reconciled queue.
+    if (restoreQueue !== undefined) await atomicWrite(queuePath, restoreQueue);
+  }
+}
+
+/**
+ * Replace the queue file with a copy that omits excluded findings, returning the original text to
+ * restore afterwards. Leaves the file untouched (and returns undefined) if it is not well formed.
+ */
+async function writeFilteredQueue(queuePath: string, excludedIds: readonly string[]): Promise<string | undefined> {
+  const original = await fs.readFile(queuePath, 'utf8');
+  let filtered: Record<string, unknown> | undefined;
+  try {
+    filtered = filterQueueDocument(JSON.parse(original) as unknown, excludedIds);
+  } catch {
+    filtered = undefined;
+  }
+  if (filtered === undefined) return undefined;
+  await atomicWrite(queuePath, `${JSON.stringify(filtered, null, 2)}\n`);
+  return original;
+}
+
+// === Pre-exploitation review gate ===
+
+const REVIEW_PACKET_FILE = 'exploit-review.md';
+const APPROVAL_RECORD_FILE = 'exploit-approval.json';
+
+export interface ExploitReviewPacketResult {
+  readonly findingCount: number;
+  readonly idsByClass: Record<string, string[]>;
+  readonly packetFile: string;
+  /** Content digest of each finding the packet showed, keyed by ID. */
+  readonly findingDigests: Record<string, string>;
+}
+
+/** Same container path the customer-copy mount uses; only written when `-o` mounted it. */
+const CUSTOMER_OUTPUT_DIR = '/app/output';
+
+async function writeGateFile(input: ActivityInput, internalName: string, outputName: string, body: string) {
+  await atomicWrite(path.join(generateInternalPath(buildSessionMetadata(input)), internalName), body);
+  if (input.customerOutputRoute === 'mounted') {
+    await atomicWrite(path.join(CUSTOMER_OUTPUT_DIR, outputName), body);
+  }
+}
+
+/**
+ * Write the review packet for the classes about to be exploited and return every queued ID, so
+ * the workflow can refuse an exclusion that names a finding the reviewer was never shown.
+ */
+export async function writeExploitReviewPacket(
+  input: ActivityInput,
+  classes: readonly ReconciliationClass[],
+): Promise<ExploitReviewPacketResult> {
+  const dir = deliverablesDir(input.repoPath, input.deliverablesSubdir);
+  const findings: ReviewFinding[] = [];
+  const idsByClass: Record<string, string[]> = {};
+  const entriesById = new Map<string, unknown[]>();
+  for (const vulnClass of classes) {
+    const queuePath = path.join(dir, `${vulnClass}_exploitation_queue.json`);
+    const ids: string[] = [];
+    if (await fileExists(queuePath)) {
+      const doc = await readJson<{ vulnerabilities?: unknown[] }>(queuePath);
+      for (const entry of doc.vulnerabilities ?? []) {
+        const finding = toReviewFinding(vulnClass, entry);
+        if (finding === undefined) continue;
+        findings.push(finding);
+        ids.push(finding.id);
+        entriesById.set(finding.id, [...(entriesById.get(finding.id) ?? []), { vulnClass, entry }]);
+      }
+    }
+    idsByClass[vulnClass] = ids;
+  }
+
+  const packet = renderReviewPacket({
+    workspace: input.sessionId,
+    webUrl: input.webUrl,
+    generatedAt: new Date().toISOString(),
+    findings,
+  });
+  await writeGateFile(input, REVIEW_PACKET_FILE, `exploit-review-${input.sessionId}.md`, packet);
+  const findingDigests = Object.fromEntries(
+    [...entriesById].map(([id, entries]) => [id, findingDigest(entries.length === 1 ? entries[0] : entries)]),
+  );
+  return { findingCount: findings.length, idsByClass, packetFile: REVIEW_PACKET_FILE, findingDigests };
+}
+
+/**
+ * Audit record of the reviewer's decision, next to the packet it answered. Nothing reads it back:
+ * agents can write to the workspace, so a resume takes the earlier decision from the copy
+ * `shannon approve` keeps on the host.
+ */
+export async function recordExploitApproval(
+  input: ActivityInput,
+  decision: {
+    readonly approved: boolean;
+    readonly excludedIds: readonly string[];
+    readonly reviewer?: string;
+    readonly decidedAt: number;
+    readonly findingCount: number;
+    readonly findingDigests: Readonly<Record<string, string>>;
+  },
+): Promise<void> {
+  const record = {
+    schema_version: 2,
+    workspace: input.sessionId,
+    workflow_id: input.workflowId,
+    target: input.webUrl,
+    decision: decision.approved ? 'approved' : 'rejected',
+    excluded_ids: decision.excludedIds,
+    reviewer: decision.reviewer ?? null,
+    finding_count: decision.findingCount,
+    finding_digests: decision.findingDigests,
+    decided_at: new Date(decision.decidedAt).toISOString(),
+  };
+  await writeGateFile(
+    input,
+    APPROVAL_RECORD_FILE,
+    `exploit-approval-${input.sessionId}.json`,
+    `${JSON.stringify(record, null, 2)}\n`,
+  );
 }
 
 export async function runInjectionExploitAgent(input: ActivityInput): Promise<AgentMetrics> {
@@ -1304,6 +1470,7 @@ export async function assembleReportActivity(
       exploit,
       participatingClasses: durableState.participating_classes,
       knownFailedClasses: renderFailedClasses,
+      ...(input.exploitExclusions !== undefined && { reviewerExcludedIds: input.exploitExclusions }),
     });
     return { failedClasses: assembled.failedClasses };
   } catch (error) {
@@ -1427,6 +1594,7 @@ export async function finalizeReportOutputs(
       templatePath: TYPST_TEMPLATE,
       ...(degradedSarif && { degradedSarif }),
       ...(priorPdfProvenance !== undefined && { priorPdfProvenance }),
+      ...(input.exploitReview !== undefined && { exploitReview: input.exploitReview }),
     });
   } catch (error) {
     throw deterministicActivityFailure(error, 'ReportFinalizationError');
@@ -1541,13 +1709,14 @@ export async function surfaceReportOutputs(input: ActivityInput): Promise<Surfac
     verifiedProvenance = storedProvenance;
   }
 
-  const customerDir =
-    input.customerOutputRoute === 'mounted'
-      ? '/app/output'
-      : generateAuditPath({ id: input.sessionId, webUrl: input.webUrl, repoPath: input.repoPath });
+  const sharedOutputDir = input.customerOutputRoute === 'mounted';
+  const customerDir = sharedOutputDir
+    ? '/app/output'
+    : generateAuditPath({ id: input.sessionId, webUrl: input.webUrl, repoPath: input.repoPath });
   const result = await surfaceReportOutputsService({
     deliverablesDir: deliverablesPath,
     customerDir,
+    ...(sharedOutputDir && { fileNamePrefix: input.sessionId }),
     logger: createActivityLogger(),
     pdfVerification: { canonicalReportSha256, provenance: verifiedProvenance },
   });

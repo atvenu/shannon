@@ -11,6 +11,8 @@
  *   - apps/worker/src/types/run-state.ts     (PartialReasonView)
  */
 
+import type { ExploitApprovalView } from '../approval.js';
+
 export interface AgentSpec {
   /** Canonical agent name as it appears in PipelineState.completedAgents / agentMetrics. */
   readonly name: string;
@@ -165,6 +167,9 @@ const OPERATION_ACTIVITY_PROGRESS: Readonly<Record<string, ActivityProgressSpec>
   logPhaseTransition: { key: 'audit-log', label: 'Update audit log', kind: 'operation' },
   logWorkflowComplete: { key: 'audit-log', label: 'Finalize audit log', kind: 'operation' },
   saveCheckpoint: { key: 'checkpoint', label: 'Save checkpoint', kind: 'operation' },
+  writeExploitReviewPacket: { key: 'exploit-approval', label: 'Write review packet', kind: 'operation' },
+  recordExploitApproval: { key: 'exploit-approval', label: 'Record approval', kind: 'operation' },
+  loadExploitApproval: { key: 'exploit-approval', label: 'Load earlier approval', kind: 'operation' },
   seedEmptyProducerQueue: {
     key: 'miscellaneous-pipeline',
     label: 'Preparing miscellaneous findings',
@@ -387,5 +392,7 @@ export interface PipelineState {
   readonly nonFatalFailures?: { readonly phase: string; readonly error: string }[];
   /** Ordered durable degradation reasons with safe messages; empty or absent for full success. */
   readonly partialReasons?: readonly PartialReasonView[];
+  /** Pre-exploitation review gate; absent when no class had anything to exploit. */
+  readonly exploitApproval?: ExploitApprovalView;
   readonly summary: PipelineSummary | null;
 }

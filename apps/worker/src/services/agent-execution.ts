@@ -70,6 +70,8 @@ export interface AgentExecutionInput {
    */
   successDisposition?: 'terminal' | 'report-draft';
   cancellationSignal?: AbortSignal | undefined;
+  /** Appended verbatim to the rendered prompt (reviewer exclusions for exploit agents). */
+  promptSuffix?: string | undefined;
 }
 
 interface FailAgentOpts {
@@ -171,6 +173,7 @@ export class AgentExecutionService {
       writeDeliverable,
       successDisposition = 'terminal',
       cancellationSignal,
+      promptSuffix,
     } = input;
     const gitPaths = getAgentGitPaths(agentName);
 
@@ -215,6 +218,7 @@ export class AgentExecutionService {
         logger,
         promptDir,
       );
+      if (promptSuffix) prompt += promptSuffix;
     } catch (error) {
       const errorMessage = error instanceof Error ? error.message : String(error);
       return err(

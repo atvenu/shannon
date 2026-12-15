@@ -8,7 +8,15 @@
  */
 
 import { setTimeout as sleep } from 'node:timers/promises';
-import { Client, Connection, WorkflowFailedError, WorkflowNotFoundError } from '@temporalio/client';
+import {
+  Client,
+  Connection,
+  WorkflowFailedError,
+  WorkflowNotFoundError,
+  WorkflowUpdateFailedError,
+} from '@temporalio/client';
+import { EXPLOIT_APPROVAL_UPDATE } from './approval.js';
+import type { ApprovalAck } from './approval-store.js';
 import { ACTIVITY_TO_PROGRESS, type PipelineState } from './scan/pipeline.js';
 
 const ADDRESS = '127.0.0.1:7233';
@@ -170,6 +178,38 @@ export async function describeWorkflowLifecycle(workflowId: string): Promise<Wor
     return { kind: 'unknown', status: desc.status.name };
   } catch (err) {
     if (err instanceof WorkflowNotFoundError) return { kind: 'not-found' };
+    throw err;
+  }
+}
+
+export type ExploitDecisionResult =
+  | { readonly kind: 'accepted'; readonly ack: ApprovalAck }
+  | { readonly kind: 'refused'; readonly message: string }
+  | { readonly kind: 'not-found' };
+
+/**
+ * Send the reviewer's decision to the scan's pre-exploitation gate. The worker validates it before
+ * accepting, so a scan that is not waiting, or an exclusion naming an unknown ID, comes back as
+ * `refused` with the worker's reason and changes nothing.
+ */
+export async function sendExploitDecision(
+  workflowId: string,
+  decision: { approved: boolean; excludedIds: readonly string[]; reviewer?: string },
+): Promise<ExploitDecisionResult> {
+  const client = await getClient();
+  try {
+    const ack = await client.workflow
+      .getHandle(workflowId)
+      .executeUpdate<ApprovalAck, [unknown]>(EXPLOIT_APPROVAL_UPDATE, {
+        args: [decision],
+      });
+    return { kind: 'accepted', ack };
+  } catch (err) {
+    if (err instanceof WorkflowNotFoundError) return { kind: 'not-found' };
+    if (err instanceof WorkflowUpdateFailedError) {
+      const cause = err.cause instanceof Error ? err.cause.message : err.message;
+      return { kind: 'refused', message: cause };
+    }
     throw err;
   }
 }

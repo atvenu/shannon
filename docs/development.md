@@ -88,6 +88,13 @@ Open the Temporal Web UI for detailed monitoring:
 open http://localhost:8233
 ```
 
+Answer a scan waiting at the [pre-exploitation approval](exploit-approval.md) gate:
+
+```bash
+./shannon approve [<workspace>] [--exclude ID,ID] [--reviewer <name>]
+./shannon reject [<workspace>] [--reviewer <name>]
+```
+
 Stop Shannon:
 
 ```bash
@@ -151,7 +158,7 @@ Results are saved to the workspaces directory:
 - `./workspaces/` in source-build mode
 - `~/.shannon/workspaces/` in `npx` mode
 
-Use `-o <path>` to copy deliverables to a custom output directory after a run completes.
+Use `-o <path>` to copy deliverables to a custom output directory after a run completes. Files copied there carry the workspace name, such as `<workspace>-Security-Assessment-Report.md`, `<workspace>-Security-Assessment-Report.pdf` and `<workspace>-report.sarif`, so several runs can share one output directory. The workspace directory keeps the unprefixed names shown below.
 
 Output structure — the run directory's top level holds the final report, in PDF and Markdown; everything else is nested under a hidden `.shannon/` directory:
 

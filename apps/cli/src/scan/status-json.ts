@@ -6,6 +6,7 @@
  * state. One invocation is one snapshot — callers that want to track progress poll it.
  */
 
+import { type ApprovalJson, toApprovalJson } from '../approval.js';
 import type { DerivedPhase } from './derive.js';
 import { derivePipeline, isTerminal, scanElapsedMs } from './derive.js';
 import type { PartialReasonView } from './pipeline.js';
@@ -47,6 +48,8 @@ export interface StatusJson {
   };
   /** False when operational (Capella/reconciliation) spend is known to be incomplete. */
   readonly usageAccountingComplete?: boolean;
+  /** Pre-exploitation review gate; present once the scan reached it. */
+  readonly exploitApproval?: ApprovalJson;
   readonly phases: readonly DerivedPhase[];
 }
 
@@ -78,8 +81,10 @@ export function toStatusJson(input: RenderInput, now: number): StatusJson {
   const agenticSast = safeAgenticSast(input.state?.agenticSast);
   const usageAccountingComplete = input.state?.summary?.usageAccountingComplete;
   const failureMessage = safeTerminalFailure(input.failureMessage !== undefined, terminalFailureEvidence(input));
+  const exploitApproval = toApprovalJson(input.state?.exploitApproval);
 
   return {
+    ...(exploitApproval !== undefined && { exploitApproval }),
     workspace: safeCliIdentifier(input.workspace),
     ...(input.workflowId !== undefined && { workflowId: safeCliIdentifier(input.workflowId) }),
     status: deriveStatus(input),

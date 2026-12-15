@@ -17,6 +17,12 @@ import type { AddFindingInput, AdditionalSection, StepItem, StructuredStep } fro
 import type { VulnClass } from '../types/config.js';
 import type { ReconciliationClass } from '../types/reconciliation.js';
 import { classDisplayName, type PartialReason, type PartialReasonCode } from '../types/run-state.js';
+import {
+  type ExploitReviewMeta,
+  excludedReportSection,
+  exploitReviewSummaryLines,
+  noFindingsStatement,
+} from './exploit-approval.js';
 import { compareCategories, orderFindings } from './finding-order.js';
 
 // ============================================================================
@@ -32,6 +38,8 @@ export interface ReportMeta {
   readonly model?: string;
   /** Added deterministically during finalization; model-authored values are ignored. */
   readonly coverage?: ReportCoverage;
+  /** The pre-exploitation review decision, from the approval record; model-authored values are ignored. */
+  readonly exploit_review?: ExploitReviewMeta;
 }
 
 export interface ReportLimitation {
@@ -266,6 +274,7 @@ export function renderReport(data: ReportData): string {
   if (report_meta.model) {
     sections.push(`- Model: ${report_meta.model}`);
   }
+  sections.push(...exploitReviewSummaryLines(report_meta.exploit_review));
   sections.push('');
   sections.push(report_meta.executive_summary);
   sections.push('');
@@ -293,8 +302,11 @@ export function renderReport(data: ReportData): string {
         sections.push(renderNotAssessedSection(notAssessedClasses));
       }
     } else {
-      sections.push('No vulnerabilities were identified during this assessment.');
+      sections.push(
+        noFindingsStatement(report_meta.exploit_review) ?? 'No vulnerabilities were identified during this assessment.',
+      );
     }
+    sections.push('', excludedReportSection(report_meta.exploit_review));
     return `${sections.join('\n').trimEnd()}\n`;
   }
 
@@ -351,5 +363,6 @@ export function renderReport(data: ReportData): string {
     }
   }
 
+  sections.push(excludedReportSection(report_meta.exploit_review));
   return `${sections.join('\n').trimEnd()}\n`;
 }

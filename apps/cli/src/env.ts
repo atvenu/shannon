@@ -30,6 +30,8 @@ import { AGENT_TIMEOUT_ENV, MAX_CONCURRENCY_ENV } from './run-limits.js';
  */
 const COMMON_FORWARD_VARS = [
   'SHANNON_AI_MODEL',
+  // Per-agent model ids under SHANNON_AI_MODEL's provider; the worker parses and validates them.
+  'SHANNON_AI_MODEL_OVERRIDES',
   'SHANNON_AI_BASE_URL',
   // Opt-in debug flag: when set, the worker persists a bounded, sanitized snippet of a failed
   // provider turn's raw error message to error.log. Off by default; provider prose stays out of

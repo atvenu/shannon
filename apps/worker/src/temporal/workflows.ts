@@ -21,6 +21,7 @@ import {
   type ActivityInterfaceFor,
   ApplicationFailure,
   CancellationScope,
+  condition,
   executeChild,
   isCancellation,
   log,
@@ -44,7 +45,13 @@ import {
   type SarifRef,
 } from '../ai/sast/types.js';
 import type { WorkflowPhase } from '../audit/safe-fields.js';
-import type { AgentName, VulnType } from '../types/agents.js';
+import {
+  type ExploitApprovalRequest,
+  normalizeApprovalRequest,
+  parseApprovalRecord,
+  priorDecisionApplies,
+} from '../services/exploit-approval.js';
+import type { AgentName, ExploitationDecision, VulnType } from '../types/agents.js';
 import { ALL_AGENTS } from '../types/agents.js';
 import { ALL_VULN_CLASSES, type VulnClass } from '../types/config.js';
 import type { ReconciliationClass } from '../types/reconciliation.js';
@@ -76,6 +83,7 @@ import {
   type CapellaStageProgress,
   capellaStageProgress,
   type DurableStateSummary,
+  exploitApproval,
   type FinalizeReportActivityResult,
   getProgress,
   type NonFatalFailure,
@@ -377,6 +385,30 @@ function isAgentName(value: string): value is AgentName {
 }
 
 /** Core current-release pipeline orchestration. */
+/** A class lane after analysis: either the decision that feeds exploitation, or its final failure. */
+interface ClassAnalysis {
+  readonly vulnType: VulnType;
+  readonly vulnMetrics: AgentMetrics | null;
+  readonly decision: ExploitationDecision | null;
+  readonly failure: VulnExploitPipelineResult | null;
+}
+
+/** The miscellaneous lane after analysis. `absent` means no SARIF, so the lane never ran. */
+type MiscellaneousAnalysis =
+  | { readonly kind: 'absent' }
+  | { readonly kind: 'settled' }
+  | { readonly kind: 'failed' }
+  | { readonly kind: 'decided'; readonly decision: ExploitationDecision };
+
+/** `none`: no gate was needed. `decided`: the reviewer's answer and the IDs the packet showed. */
+type GateOutcome =
+  | { readonly kind: 'none' }
+  | {
+      readonly kind: 'decided';
+      readonly request: ExploitApprovalRequest;
+      readonly idsByClass: Readonly<Record<string, readonly string[]>>;
+    };
+
 export async function pentestPipeline(input: PipelineInput): Promise<PipelineState> {
   if (!input.repoPath || input.repoPath.includes('..')) {
     throw ApplicationFailure.nonRetryable('Invalid repository path.', failureType('ConfigurationError'));
@@ -470,6 +502,51 @@ export async function pentestPipeline(input: PipelineInput): Promise<PipelineSta
   setHandler(capellaStageProgress, (progress: CapellaStageProgress): void => {
     recordCapellaStage(progress);
   });
+
+  // Pre-exploitation review gate. The packet activity fills `approvalKnownIds`; the update is
+  // refused (back to the CLI, synchronously) unless the scan is waiting and every exclusion
+  // names a finding the packet showed.
+  let approvalKnownIds: ReadonlySet<string> = new Set();
+  let approvalDigests: Readonly<Record<string, string>> = {};
+  let approvalRequest: ExploitApprovalRequest | undefined;
+  // Comes from the workflow input (the CLI's host-side copy), never from the workspace folder.
+  const priorApproval =
+    stateContext === 'resume' && input.priorExploitApproval !== undefined
+      ? parseApprovalRecord(input.priorExploitApproval)
+      : undefined;
+
+  function normalizeOrRefuse(raw: unknown): ExploitApprovalRequest {
+    // `approvalRequest` closes the window between a decision being accepted and the workflow
+    // leaving the wait, so a second decision in the same activation is refused, not overwritten.
+    if (state.exploitApproval?.status !== 'awaiting' || approvalRequest !== undefined) {
+      throw ApplicationFailure.nonRetryable('This scan is not waiting for exploitation approval.');
+    }
+    const result = normalizeApprovalRequest(raw, approvalKnownIds);
+    if (!result.ok) throw ApplicationFailure.nonRetryable(result.error);
+    return result.request;
+  }
+
+  setHandler(
+    exploitApproval,
+    (raw: unknown) => {
+      const request = normalizeOrRefuse(raw);
+      approvalRequest = request;
+      // The CLI saves this on the host so a resume can reuse the decision for unchanged findings.
+      return {
+        approved: request.approved,
+        excludedIds: [...request.excludedIds],
+        ...(request.reviewer !== undefined && { reviewer: request.reviewer }),
+        workspace: sessionId,
+        findingCount: state.exploitApproval?.findingCount ?? 0,
+        findingDigests: { ...approvalDigests },
+      };
+    },
+    {
+      validator: (raw: unknown): void => {
+        normalizeOrRefuse(raw);
+      },
+    },
+  );
 
   const activityInput: ActivityInput = {
     webUrl: input.webUrl,
@@ -768,12 +845,17 @@ export async function pentestPipeline(input: PipelineInput): Promise<PipelineSta
    * reconciliation had already started when the failure hit picks which of the two safe messages
    * and partial-reason codes the class is recorded under.
    */
-  async function runVulnExploitPipeline(
+  /**
+   * The analysis half of a class lane: the vuln agent, joining the shared Capella settlement,
+   * reconciliation, and the exploitation decision. It stops before exploitation so every class
+   * can be reviewed together at one gate. A failure is caught and carried as the class's final
+   * result, exactly as the single lane did, so one class failing never aborts the others.
+   */
+  async function runClassAnalysis(
     vulnType: VulnType,
     runVulnAgent: () => Promise<AgentMetrics>,
-    runExploitAgent: () => Promise<AgentMetrics>,
     capella: Promise<CapellaSettlement>,
-  ): Promise<VulnExploitPipelineResult> {
+  ): Promise<ClassAnalysis> {
     const vulnAgentName = `${vulnType}-vuln` as AgentName;
     const exploitAgentName = `${vulnType}-exploit` as AgentName;
     let reconciliationStarted = false;
@@ -799,10 +881,65 @@ export async function pentestPipeline(input: PipelineInput): Promise<PipelineSta
       await reconcileClass(vulnType, settled.sarif);
       reconciliationCompleted = true;
       const decision = await deterministicActs.checkExploitationQueue(activityInput, vulnType);
+      return { vulnType, vulnMetrics, decision, failure: null };
+    } catch (error) {
+      if (hasCancellationInCauseChain(error)) throw error;
+      const message =
+        reconciliationStarted && !reconciliationCompleted ? CLASS_RECONCILIATION_FAILURE : CLASS_PIPELINE_FAILURE;
+      if (reconciliationStarted && !reconciliationCompleted) {
+        state.failedReconciliations.push({ vulnerabilityClass: vulnType, error: message });
+        addPartialReason({ code: 'class_reconciliation_failed', vulnerabilityClass: vulnType });
+      } else {
+        addPartialReason({ code: 'class_pipeline_failed', vulnerabilityClass: vulnType });
+      }
+      return {
+        vulnType,
+        vulnMetrics: state.agentMetrics[vulnAgentName] ?? null,
+        decision: null,
+        failure: {
+          vulnType,
+          vulnMetrics: state.agentMetrics[vulnAgentName] ?? null,
+          exploitMetrics: state.agentMetrics[exploitAgentName] ?? null,
+          exploitDecision: null,
+          error: message,
+        },
+      };
+    }
+  }
+
+  /** Whether the gate leaves this lane anything to exploit. */
+  function gateAllows(vulnerabilityClass: ReconciliationClass, gate: GateOutcome): boolean {
+    if (gate.kind === 'none') return true;
+    if (!gate.request.approved) return false;
+    const excluded = new Set(gate.request.excludedIds);
+    const ids = gate.idsByClass[vulnerabilityClass] ?? [];
+    return ids.some((id) => !excluded.has(id));
+  }
+
+  /** The exploit half of a class lane, run only after the gate has been decided. */
+  async function runClassExploit(
+    analysis: ClassAnalysis,
+    runExploitAgent: () => Promise<AgentMetrics>,
+    gate: GateOutcome,
+  ): Promise<VulnExploitPipelineResult> {
+    if (analysis.failure !== null || analysis.decision === null) {
+      return (
+        analysis.failure ?? {
+          vulnType: analysis.vulnType,
+          vulnMetrics: analysis.vulnMetrics,
+          exploitMetrics: null,
+          exploitDecision: null,
+          error: CLASS_PIPELINE_FAILURE,
+        }
+      );
+    }
+    const { vulnType, vulnMetrics, decision } = analysis;
+    const exploitAgentName = `${vulnType}-exploit` as AgentName;
+    try {
       let exploitMetrics: AgentMetrics | null = null;
       if (exploit && shouldSkip(exploitAgentName)) {
         markCompleted(exploitAgentName);
-      } else if (exploit && decision.shouldExploit) {
+      } else if (exploit && decision.shouldExploit && gateAllows(vulnType, gate)) {
         exploitMetrics = await runExploitAgent();
         state.agentMetrics[exploitAgentName] = exploitMetrics;
         markCompleted(exploitAgentName);
@@ -823,22 +960,113 @@ export async function pentestPipeline(input: PipelineInput): Promise<PipelineSta
       };
     } catch (error) {
       if (hasCancellationInCauseChain(error)) throw error;
-      const message =
-        reconciliationStarted && !reconciliationCompleted ? CLASS_RECONCILIATION_FAILURE : CLASS_PIPELINE_FAILURE;
-      if (reconciliationStarted && !reconciliationCompleted) {
-        state.failedReconciliations.push({ vulnerabilityClass: vulnType, error: message });
-        addPartialReason({ code: 'class_reconciliation_failed', vulnerabilityClass: vulnType });
-      } else {
-        addPartialReason({ code: 'class_pipeline_failed', vulnerabilityClass: vulnType });
-      }
+      addPartialReason({ code: 'class_pipeline_failed', vulnerabilityClass: vulnType });
       return {
         vulnType,
-        vulnMetrics: state.agentMetrics[vulnAgentName] ?? null,
+        vulnMetrics,
         exploitMetrics: state.agentMetrics[exploitAgentName] ?? null,
         exploitDecision: null,
-        error: message,
+        error: CLASS_PIPELINE_FAILURE,
       };
     }
+  }
+
+  /**
+   * The single pre-exploitation gate. Writes the review packet for every lane about to exploit,
+   * then waits, durably and without a timeout, for `shannon approve` or `shannon reject`. A run
+   * with nothing to exploit, or one whose exploit agents all finished before a resume, never waits.
+   */
+  /**
+   * Make a decision effective for the rest of the run: exploit activities read the exclusions,
+   * and finalization carries the review into the report. A rejection excludes every finding the
+   * packet showed, so report assembly records each class as excluded rather than missing.
+   */
+  function applyDecision(request: ExploitApprovalRequest, findingCount: number, packetIds: readonly string[]): void {
+    activityInput.exploitExclusions = request.approved ? [...request.excludedIds] : [...packetIds];
+    activityInput.exploitReview = {
+      decision: request.approved ? 'approved' : 'rejected',
+      ...(request.reviewer !== undefined && { reviewer: request.reviewer }),
+      excluded_ids: [...request.excludedIds],
+      finding_count: findingCount,
+    };
+  }
+
+  /**
+   * On a resume with nothing left to gate (every exploit agent finished, or only reporting
+   * remains), restore the earlier decision so the report still states it.
+   */
+  async function restorePriorDecision(): Promise<void> {
+    if (!exploit || activityInput.exploitReview !== undefined) return;
+    if (priorApproval === undefined || priorApproval.workspace !== sessionId) return;
+    applyDecision(priorApproval.request, priorApproval.findingCount, priorApproval.packetIds);
+  }
+
+  async function awaitExploitApproval(classes: readonly ReconciliationClass[]): Promise<GateOutcome> {
+    if (!exploit || classes.length === 0) return { kind: 'none' };
+    const packet = await deterministicActs.writeExploitReviewPacket(activityInput, classes);
+    const packetIds = Object.values(packet.idsByClass).flat();
+
+    // A resume whose findings the earlier reviewer saw, each unchanged, keeps the earlier decision
+    // instead of asking again.
+    const prior = priorApproval;
+    if (
+      prior !== undefined &&
+      priorDecisionApplies(prior, {
+        resumed: stateContext === 'resume',
+        workspace: sessionId,
+        findingDigests: packet.findingDigests,
+      })
+    ) {
+      state.exploitApproval = {
+        status: prior.request.approved ? 'approved' : 'rejected',
+        findingCount: prior.findingCount,
+        packetFile: packet.packetFile,
+        excludedIds: [...prior.request.excludedIds],
+        ...(prior.request.reviewer !== undefined && { reviewer: prior.request.reviewer }),
+      };
+      applyDecision(prior.request, prior.findingCount, prior.packetIds);
+      return { kind: 'decided', request: prior.request, idsByClass: packet.idsByClass };
+    }
+
+    // Lanes asked to exploit, so the gate waits even if the packet could read no finding IDs:
+    // failing closed beats letting exploitation through unreviewed.
+    approvalKnownIds = new Set(packetIds);
+    approvalDigests = packet.findingDigests;
+    state.exploitApproval = {
+      status: 'awaiting',
+      findingCount: packet.findingCount,
+      packetFile: packet.packetFile,
+      excludedIds: [],
+    };
+    const previousAgent = state.currentAgent;
+    state.currentPhase = 'exploit-approval';
+    state.currentAgent = null;
+    await deterministicActs.logPhaseTransition(activityInput, 'exploit-approval', 'start');
+
+    await condition(() => approvalRequest !== undefined);
+    const request = approvalRequest as ExploitApprovalRequest;
+
+    const decidedAt = Date.now();
+    state.exploitApproval = {
+      ...state.exploitApproval,
+      status: request.approved ? 'approved' : 'rejected',
+      excludedIds: [...request.excludedIds],
+      ...(request.reviewer !== undefined && { reviewer: request.reviewer }),
+      decidedAt,
+    };
+    applyDecision(request, packet.findingCount, packetIds);
+    await deterministicActs.recordExploitApproval(activityInput, {
+      approved: request.approved,
+      excludedIds: request.excludedIds,
+      ...(request.reviewer !== undefined && { reviewer: request.reviewer }),
+      decidedAt,
+      findingCount: packet.findingCount,
+      findingDigests: packet.findingDigests,
+    });
+    await deterministicActs.logPhaseTransition(activityInput, 'exploit-approval', 'complete');
+    state.currentPhase = 'vulnerability-exploitation';
+    state.currentAgent = previousAgent;
+    return { kind: 'decided', request, idsByClass: packet.idsByClass };
   }
 
   /**
@@ -1109,17 +1337,31 @@ export async function pentestPipeline(input: PipelineInput): Promise<PipelineSta
    * Its outcome is durably recorded (not just success/failure) so a resumed run knows whether
    * the class was ever admitted for exploitation, rather than re-deciding admission from scratch.
    */
-  async function runMiscellaneousPipeline(effectiveSarif: SarifRef): Promise<void> {
-    // This lane records no operational stage of its own. It is a span around work that
-    // already reports itself -- `reconcileClass('miscellaneous')` and the miscellaneous
-    // exploit agent -- so a row here would count both a second time.
-    //
+  function recordMiscellaneousFailure(reconciliationCompleted: boolean): void {
+    const message = reconciliationCompleted ? MISCELLANEOUS_PIPELINE_FAILURE : CLASS_RECONCILIATION_FAILURE;
+    if (!reconciliationCompleted) {
+      state.failedReconciliations.push({ vulnerabilityClass: 'miscellaneous', error: message });
+      addPartialReason({ code: 'class_reconciliation_failed', vulnerabilityClass: 'miscellaneous' });
+    } else {
+      addPartialReason({ code: 'class_pipeline_failed', vulnerabilityClass: 'miscellaneous' });
+    }
+    addNonFatal({
+      phase: reconciliationCompleted ? 'miscellaneous-pipeline' : 'reconciliation:miscellaneous',
+      error: message,
+    });
+  }
+
+  /**
+   * The analysis half of the miscellaneous lane: seed, reconcile, decide. It records no
+   * operational stage of its own, since `reconcileClass('miscellaneous')` already reports itself.
+   */
+  async function runMiscellaneousAnalysis(effectiveSarif: SarifRef): Promise<MiscellaneousAnalysis> {
     // An earlier run already settled this class. Re-deciding admission would ask durable state to
     // move backwards, which fails closed and would be recorded as a class failure that never
     // happened; re-running the lane would also repeat work that run already paid for.
     if (miscellaneousLaneIsSettled(miscellaneousOutcome)) {
       if (miscellaneousOutcome === 'completed') markCompleted('miscellaneous-exploit');
-      return;
+      return { kind: 'settled' };
     }
     let reconciliationCompleted = false;
     try {
@@ -1127,10 +1369,35 @@ export async function pentestPipeline(input: PipelineInput): Promise<PipelineSta
       await reconcileClass('miscellaneous', effectiveSarif);
       reconciliationCompleted = true;
       const decision = await deterministicActs.checkExploitationQueue(activityInput, 'miscellaneous' as VulnType);
+      return { kind: 'decided', decision };
+    } catch (error) {
+      if (hasCancellationInCauseChain(error)) throw error;
+      recordMiscellaneousFailure(reconciliationCompleted);
+      return { kind: 'failed' };
+    }
+  }
+
+  /**
+   * The exploit half of the miscellaneous lane. A rejected or fully excluded lane records
+   * `not_actionable`: durable state refuses `exploitation_disabled` while exploitation is on.
+   */
+  async function runMiscellaneousExploit(analysis: MiscellaneousAnalysis, gate: GateOutcome): Promise<void> {
+    if (analysis.kind !== 'decided') return;
+    const { decision } = analysis;
+    try {
       let outcome: MiscellaneousOutcome;
       if (!exploit) {
         outcome = 'exploitation_disabled';
       } else if (!decision.shouldExploit) {
+        outcome = 'not_actionable';
+      } else if (!shouldSkip('miscellaneous-exploit') && !gateAllows('miscellaneous', gate)) {
+        // An earlier run already admitted this lane, and durable state cannot move from
+        // `expected` back to `not_actionable`. Leave it admitted but unrun; the report then
+        // treats the class as not included rather than recording a pipeline failure.
+        if (miscellaneousOutcome === 'expected') {
+          markSkipped('miscellaneous-exploit');
+          return;
+        }
         outcome = 'not_actionable';
       } else {
         const admitted = await deterministicActs.persistMiscellaneousOutcome(activityInput, 'expected');
@@ -1144,29 +1411,19 @@ export async function pentestPipeline(input: PipelineInput): Promise<PipelineSta
       applyDurableSummary(persisted);
     } catch (error) {
       if (hasCancellationInCauseChain(error)) throw error;
-      const message = reconciliationCompleted ? MISCELLANEOUS_PIPELINE_FAILURE : CLASS_RECONCILIATION_FAILURE;
-      if (!reconciliationCompleted) {
-        state.failedReconciliations.push({ vulnerabilityClass: 'miscellaneous', error: message });
-        addPartialReason({ code: 'class_reconciliation_failed', vulnerabilityClass: 'miscellaneous' });
-      } else {
-        addPartialReason({ code: 'class_pipeline_failed', vulnerabilityClass: 'miscellaneous' });
-      }
-      addNonFatal({
-        phase: reconciliationCompleted ? 'miscellaneous-pipeline' : 'reconciliation:miscellaneous',
-        error: message,
-      });
+      recordMiscellaneousFailure(true);
     }
   }
 
   /**
-   * The sixth exploitation lane. It joins the same settled Capella SARIF the five fixed classes
-   * join and runs concurrently with them, rather than trailing them serially. Only cancellation
-   * escapes; runMiscellaneousPipeline reports every other outcome as durable state and non-fatal reasons.
+   * The sixth lane's analysis. It joins the same settled Capella SARIF the five fixed classes
+   * join. Only cancellation escapes; every other outcome is durable state and non-fatal reasons.
    */
-  async function runMiscellaneousExploitLane(capella: Promise<CapellaSettlement>): Promise<void> {
+  async function runMiscellaneousAnalysisLane(capella: Promise<CapellaSettlement>): Promise<MiscellaneousAnalysis> {
     const settled = await capella;
     if (settled.outcome === 'cancelled') throw settled.error;
-    if (settled.sarif !== undefined) await runMiscellaneousPipeline(settled.sarif);
+    if (settled.sarif === undefined) return { kind: 'absent' };
+    return runMiscellaneousAnalysis(settled.sarif);
   }
 
   function recordAssemblyOmissions(failedClasses: readonly ReconciliationClass[]): void {
@@ -1442,17 +1699,71 @@ export async function pentestPipeline(input: PipelineInput): Promise<PipelineSta
       state.currentPhase = 'vulnerability-exploitation';
       state.currentAgent = 'pipelines';
       await deterministicActs.logPhaseTransition(activityInput, 'vulnerability-exploitation', 'start');
-      const classLanes = buildPipelineConfigs().map(
-        (config) => () => runVulnExploitPipeline(config.vulnType, config.runVuln, config.runExploit, settlement),
+      const configs = buildPipelineConfigs();
+      const laneLimit = input.maxConcurrency ?? PIPELINE_LANE_COUNT;
+
+      // 1. Analysis for every lane. Exploitation waits for all of them so one review covers
+      // every class. The miscellaneous lane is queued last: it waits on the SARIF settlement,
+      // so it should not hold a slot while waiting.
+      const analysisResults = await runWithConcurrencyLimit<ClassAnalysis | MiscellaneousAnalysis>(
+        [
+          ...configs.map((config) => () => runClassAnalysis(config.vulnType, config.runVuln, settlement)),
+          () => runMiscellaneousAnalysisLane(settlement),
+        ],
+        laneLimit,
       );
-      // Queued last: it waits on the SARIF settlement, so it should not hold a slot while waiting.
+      // Analysis halves catch everything except cancellation. Any rejection goes through the
+      // same aggregation as before: cancellation propagates, anything else fails the phase.
+      const analysisRejections = analysisResults.filter((result) => result.status === 'rejected');
+      if (analysisRejections.length > 0) {
+        aggregatePipelineResults(analysisRejections as PromiseSettledResult<VulnExploitPipelineResult>[]);
+      }
+      const analyses = analysisResults.map(
+        (result) => (result as PromiseFulfilledResult<ClassAnalysis | MiscellaneousAnalysis>).value,
+      );
+      const classAnalyses = analyses.slice(0, configs.length) as ClassAnalysis[];
+      const miscellaneousAnalysis = analyses[configs.length] as MiscellaneousAnalysis;
+
+      // Every class failing fails the phase regardless of exploitation, so fail now rather than
+      // ask a reviewer to authorize live exploitation in a scan that cannot succeed.
+      if (classAnalyses.every((analysis) => analysis.failure !== null)) {
+        aggregatePipelineResults(
+          classAnalyses.map((analysis) => ({
+            status: 'fulfilled' as const,
+            value: analysis.failure as VulnExploitPipelineResult,
+          })),
+        );
+      }
+
+      // 2. The gate, over every lane that still has an exploit agent to run.
+      const gateClasses: ReconciliationClass[] = classAnalyses
+        .filter(
+          (analysis) =>
+            analysis.failure === null &&
+            analysis.decision?.shouldExploit === true &&
+            !shouldSkip(`${analysis.vulnType}-exploit` as AgentName),
+        )
+        .map((analysis) => analysis.vulnType);
+      if (
+        miscellaneousAnalysis.kind === 'decided' &&
+        miscellaneousAnalysis.decision.shouldExploit &&
+        !shouldSkip('miscellaneous-exploit')
+      ) {
+        gateClasses.push('miscellaneous');
+      }
+      const gate = await awaitExploitApproval(gateClasses);
+
+      // 3. Exploitation, within what the reviewer approved.
+      const exploitLanes = configs.map(
+        (config, index) => () => runClassExploit(classAnalyses[index] as ClassAnalysis, config.runExploit, gate),
+      );
       const miscellaneousLane = async (): Promise<undefined> => {
-        await runMiscellaneousExploitLane(settlement);
+        await runMiscellaneousExploit(miscellaneousAnalysis, gate);
         return undefined;
       };
       const laneResults = await runWithConcurrencyLimit<VulnExploitPipelineResult | undefined>(
-        [...classLanes, miscellaneousLane],
-        input.maxConcurrency ?? PIPELINE_LANE_COUNT,
+        [...exploitLanes, miscellaneousLane],
+        laneLimit,
       );
       // The miscellaneous lane only rejects on cancellation, which must propagate.
       const miscellaneousResult = laneResults[laneResults.length - 1];
@@ -1464,6 +1775,7 @@ export async function pentestPipeline(input: PipelineInput): Promise<PipelineSta
       await deterministicActs.logPhaseTransition(activityInput, 'vulnerability-exploitation', 'complete');
     }
 
+    await restorePriorDecision();
     await finalizeReportPipeline();
 
     // One terminal contract everywhere: reaching this point proved the canonical report

@@ -305,6 +305,8 @@ Use these guides for operational detail:
 | [Platforms and networking](docs/platforms.md)             | Windows/WSL2, Linux, macOS, Docker networking, local apps, and custom hostnames.                                                                                          |
 | [Workspaces and resuming](docs/workspaces.md)             | Naming workspaces, resuming interrupted scans, and workspace storage.                                                                                                     |
 | [Safety and limitations](docs/safety.md)                  | Authorized-use requirements, non-production guidance, mutative effects, cost, and model caveats.                                                                          |
+| [Pre-exploitation approval](docs/exploit-approval.md)     | The review gate before exploitation: the review packet, approving, excluding findings, rejecting, and how decisions appear in the report.                                |
+| [Network-restricted sandbox](docs/sandbox.md)             | Running Shannon in a Lima VM on macOS whose containers reach only Amazon Bedrock and the allowed target ports.                                                            |
 | [Coverage and roadmap](docs/coverage-roadmap.md)          | Current vulnerability coverage and planned work.                                                                                                                          |
 | [Pro and Enterprise](docs/keygraph-platform.md)           | Shannon compared with Pro, Enterprise, and the Community Program: black-box pentesting, SCA and secrets, findings management, fix pull requests, retests, Jira, and deployment. |
 

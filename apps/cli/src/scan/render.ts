@@ -7,7 +7,10 @@
  * Colors and Unicode glyphs are gated by the caller so the frame degrades off a TTY.
  */
 
+import path from 'node:path';
+import { approvalLines, REVIEW_PACKET_FILE } from '../approval.js';
 import { BOLD, DIM, GOLD, paint, RED, YELLOW } from '../colors.js';
+import { getWorkspacesDir } from '../home.js';
 import { commandPrefix } from '../mode.js';
 import type { RunningAgent } from '../temporal-client.js';
 import { derivePipeline, isTerminal, type RunState, scanElapsedMs } from './derive.js';
@@ -332,7 +335,27 @@ function footerLines(input: RenderInput, opts: RenderOptions): string[] {
     ];
   }
 
-  const lines = [footerDivider(opts), footerRow('Logs', logsValue, opts), footerRow('Temporal', temporalValue, opts)];
+  const lines = [
+    ...gateLines(input, opts),
+    footerDivider(opts),
+    footerRow('Logs', logsValue, opts),
+    footerRow('Temporal', temporalValue, opts),
+  ];
   if (opts.live) lines.push('', paint('  Ctrl-C stops watching — the scan keeps running.', COLORS.dim, opts.color));
   return lines;
+}
+
+/** The pre-exploitation gate, highlighted while it waits on the reviewer. */
+function gateLines(input: RenderInput, opts: RenderOptions): string[] {
+  const approval = input.state?.exploitApproval;
+  if (approval === undefined) return [];
+  const workspace = safeCliIdentifier(input.workspace);
+  const packetPath = path.join(getWorkspacesDir(), workspace, '.shannon', REVIEW_PACKET_FILE);
+  const color = approval.status === 'awaiting' ? COLORS.yellow : COLORS.dim;
+  return [
+    '',
+    ...approvalLines(approval, { workspace, prefix: commandPrefix(), packetPath }).map((line) =>
+      paint(`  ${line}`, color, opts.color),
+    ),
+  ];
 }

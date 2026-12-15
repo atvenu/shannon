@@ -1,0 +1,3 @@
+out/
+# Scan configs hold login credentials.
+configs/*.local.yaml
