@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { approvalLines, describeDecision, parseExcludeList, toApprovalJson } from './approval.js';
+import type { PipelineState } from './scan/pipeline.js';
+import { renderScan } from './scan/render.js';
 
 // === parseExcludeList ===
 
@@ -103,4 +105,33 @@ test('the acknowledgement of an approval lists what was excluded', () => {
   );
   assert.match(describeDecision({ approved: true, excludedIds: [] }), /approved[\s\S]*no exclusions/i);
   assert.match(describeDecision({ approved: false, excludedIds: [] }), /rejected/i);
+});
+
+// === status rendering ===
+
+test('the status view drops gate values that carry control characters instead of printing them', () => {
+  const state = {
+    status: 'running',
+    currentPhase: 'vulnerability-exploitation',
+    currentAgent: null,
+    completedAgents: [],
+    failedPipelines: [],
+    failedAgent: null,
+    error: null,
+    startTime: 0,
+    agentMetrics: {},
+    exploitApproval: {
+      status: 'approved',
+      findingCount: 2,
+      excludedIds: ['INJ-01\u001b[31m'],
+      reviewer: 'appsec\u001b]0;pwned\u0007\u001b[2J',
+    },
+  } as unknown as PipelineState;
+  const output = renderScan(
+    { workspace: 'acme-admin', temporalStatus: 'RUNNING', state, running: [] },
+    { now: 1_000, color: false, unicode: false, live: false, frame: 0 },
+  );
+  assert.match(output, /Exploitation approved/);
+  assert.equal(output.includes('\u001b'), false);
+  assert.equal(output.includes('\u0007'), false);
 });

@@ -98,6 +98,8 @@ export interface PipelineInput {
   workflowId?: string; // Used for audit correlation
   sessionId?: string; // Workspace directory name (distinct from workflowId for named workspaces)
   resumeFromWorkspace?: string; // Workspace name to resume from
+  /** Raw decision record the CLI saved on the host; set only on a resume. Parsed in the workflow. */
+  priorExploitApproval?: string;
   terminatedWorkflows?: string[]; // Workflows terminated during resume
 
   // Config fields — serializable, flow through to ActivityInput → getOrCreateContainer()

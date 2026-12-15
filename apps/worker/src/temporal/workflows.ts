@@ -48,7 +48,8 @@ import type { WorkflowPhase } from '../audit/safe-fields.js';
 import {
   type ExploitApprovalRequest,
   normalizeApprovalRequest,
-  priorDecisionCovers,
+  parseApprovalRecord,
+  priorDecisionApplies,
 } from '../services/exploit-approval.js';
 import type { AgentName, ExploitationDecision, VulnType } from '../types/agents.js';
 import { ALL_AGENTS } from '../types/agents.js';
@@ -506,7 +507,13 @@ export async function pentestPipeline(input: PipelineInput): Promise<PipelineSta
   // refused (back to the CLI, synchronously) unless the scan is waiting and every exclusion
   // names a finding the packet showed.
   let approvalKnownIds: ReadonlySet<string> = new Set();
+  let approvalDigests: Readonly<Record<string, string>> = {};
   let approvalRequest: ExploitApprovalRequest | undefined;
+  // Comes from the workflow input (the CLI's host-side copy), never from the workspace folder.
+  const priorApproval =
+    stateContext === 'resume' && input.priorExploitApproval !== undefined
+      ? parseApprovalRecord(input.priorExploitApproval)
+      : undefined;
 
   function normalizeOrRefuse(raw: unknown): ExploitApprovalRequest {
     // `approvalRequest` closes the window between a decision being accepted and the workflow
@@ -524,7 +531,15 @@ export async function pentestPipeline(input: PipelineInput): Promise<PipelineSta
     (raw: unknown) => {
       const request = normalizeOrRefuse(raw);
       approvalRequest = request;
-      return { approved: request.approved, excludedIds: [...request.excludedIds] };
+      // The CLI saves this on the host so a resume can reuse the decision for unchanged findings.
+      return {
+        approved: request.approved,
+        excludedIds: [...request.excludedIds],
+        ...(request.reviewer !== undefined && { reviewer: request.reviewer }),
+        workspace: sessionId,
+        findingCount: state.exploitApproval?.findingCount ?? 0,
+        findingDigests: { ...approvalDigests },
+      };
     },
     {
       validator: (raw: unknown): void => {
@@ -982,9 +997,8 @@ export async function pentestPipeline(input: PipelineInput): Promise<PipelineSta
    */
   async function restorePriorDecision(): Promise<void> {
     if (!exploit || activityInput.exploitReview !== undefined) return;
-    const prior = await deterministicActs.loadExploitApproval(activityInput);
-    if (prior === null) return;
-    applyDecision(prior.request, prior.findingCount, prior.packetIds);
+    if (priorApproval === undefined || priorApproval.workspace !== sessionId) return;
+    applyDecision(priorApproval.request, priorApproval.findingCount, priorApproval.packetIds);
   }
 
   async function awaitExploitApproval(classes: readonly ReconciliationClass[]): Promise<GateOutcome> {
@@ -992,10 +1006,17 @@ export async function pentestPipeline(input: PipelineInput): Promise<PipelineSta
     const packet = await deterministicActs.writeExploitReviewPacket(activityInput, classes);
     const packetIds = Object.values(packet.idsByClass).flat();
 
-    // A resume whose findings were all in the earlier packet keeps the earlier decision instead of
-    // asking again. A new finding the reviewer never saw means asking again.
-    const prior = await deterministicActs.loadExploitApproval(activityInput);
-    if (prior !== null && priorDecisionCovers(prior.packetIds, packetIds)) {
+    // A resume whose findings the earlier reviewer saw, each unchanged, keeps the earlier decision
+    // instead of asking again.
+    const prior = priorApproval;
+    if (
+      prior !== undefined &&
+      priorDecisionApplies(prior, {
+        resumed: stateContext === 'resume',
+        workspace: sessionId,
+        findingDigests: packet.findingDigests,
+      })
+    ) {
       state.exploitApproval = {
         status: prior.request.approved ? 'approved' : 'rejected',
         findingCount: prior.findingCount,
@@ -1010,6 +1031,7 @@ export async function pentestPipeline(input: PipelineInput): Promise<PipelineSta
     // Lanes asked to exploit, so the gate waits even if the packet could read no finding IDs:
     // failing closed beats letting exploitation through unreviewed.
     approvalKnownIds = new Set(packetIds);
+    approvalDigests = packet.findingDigests;
     state.exploitApproval = {
       status: 'awaiting',
       findingCount: packet.findingCount,
@@ -1039,7 +1061,7 @@ export async function pentestPipeline(input: PipelineInput): Promise<PipelineSta
       ...(request.reviewer !== undefined && { reviewer: request.reviewer }),
       decidedAt,
       findingCount: packet.findingCount,
-      packetIds,
+      findingDigests: packet.findingDigests,
     });
     await deterministicActs.logPhaseTransition(activityInput, 'exploit-approval', 'complete');
     state.currentPhase = 'vulnerability-exploitation';

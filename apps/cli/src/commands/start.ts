@@ -10,6 +10,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import * as p from '@clack/prompts';
+import { approvalsDir, readApprovalRecord } from '../approval-store.js';
 import { ensureDocker, ensureImage, ensureInfra, randomSuffix, spawnWorker } from '../docker.js';
 import { buildEnvFlags, loadEnv, resolveHostPiAuthPath, shouldUsePiAuth, validateCredentials } from '../env.js';
 import { fail, warn } from '../errors.js';
@@ -433,7 +434,8 @@ export async function start(args: StartArgs): Promise<void> {
   const startupErrorPath = path.join(internalPath, STARTUP_ERROR_FILENAME);
   fs.rmSync(startupErrorPath, { force: true });
 
-  // 9. Spawn the worker container.
+  // 9. Spawn the worker container. A resume carries the host-side copy of an earlier decision.
+  const priorApproval = isResume ? readApprovalRecord(approvalsDir(), workspace) : undefined;
   const proc = spawnWorker({
     version: args.version,
     url: args.url,
@@ -454,6 +456,7 @@ export async function start(args: StartArgs): Promise<void> {
     ...(args.authOnly && { authOnly: true }),
     ...(args.validateModel && { validateModel: true }),
     ...(shouldUsePiAuth() && { piAuthHostPath: resolveHostPiAuthPath() }),
+    ...(priorApproval !== undefined && { priorApproval }),
   });
 
   // Bail if `docker run -d` itself fails (mount error, image missing, etc.)

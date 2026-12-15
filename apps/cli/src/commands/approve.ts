@@ -6,6 +6,7 @@
  */
 
 import { describeDecision } from '../approval.js';
+import { approvalsDir, saveApprovalRecord } from '../approval-store.js';
 import { failWith } from '../errors.js';
 import { commandPrefix } from '../mode.js';
 import { sendExploitDecision } from '../temporal-client.js';
@@ -47,4 +48,7 @@ export async function decideExploitation(target: string, args: DecisionArgs): Pr
     failWith('CLI_PRECONDITION_FAILED', `The scan did not accept this decision: ${result.message}`);
   }
   console.log(describeDecision(result.ack));
+  if (!saveApprovalRecord(approvalsDir(), identity.workspace, result.ack)) {
+    console.log('This decision was not saved for resumes, so a resumed scan will ask again.');
+  }
 }

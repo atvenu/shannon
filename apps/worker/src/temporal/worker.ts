@@ -61,7 +61,6 @@ import {
   initDeliverableGit,
   initializeDurableScanState,
   initializeReportProgress,
-  loadExploitApproval,
   loadResumeState,
   logPhaseTransition,
   logWorkflowComplete,
@@ -177,7 +176,6 @@ export const PENTEST_ACTIVITY_NAMES = Object.freeze([
   'saveCheckpoint',
   'writeExploitReviewPacket',
   'recordExploitApproval',
-  'loadExploitApproval',
 ] as const);
 
 export const pentestActivities = Object.freeze({
@@ -221,7 +219,6 @@ export const pentestActivities = Object.freeze({
   saveCheckpoint,
   writeExploitReviewPacket,
   recordExploitApproval,
-  loadExploitApproval,
 });
 
 const registeredPentestNames = Object.keys(pentestActivities).sort();
@@ -263,6 +260,7 @@ interface CliArgs {
   authOnly: boolean;
   validateModel: boolean;
   resumeFromWorkspace?: string;
+  priorExploitApproval?: string;
 }
 
 function showUsage(): void {
@@ -276,6 +274,7 @@ function showUsage(): void {
   console.log('  --config <path>        Configuration file path');
   console.log('  --workspace <name>     Resume from existing workspace');
   console.log('  --output <path>        Stable mounted path for final customer report copies');
+  console.log('  --prior-approval <json> Decision `shannon approve` saved for this workspace (resume only)');
   console.log('  --pipeline-testing     Use minimal prompts for fast testing');
   console.log('  --validate-auth        Validate authentication only, then stop');
   console.log('  --validate-model       Validate the AI model only, then stop\n');
@@ -297,6 +296,7 @@ function parseCliArgs(argv: string[]): CliArgs {
   let authOnly = false;
   let validateModel = false;
   let resumeFromWorkspace: string | undefined;
+  let priorExploitApproval: string | undefined;
 
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
@@ -328,6 +328,12 @@ function parseCliArgs(argv: string[]): CliArgs {
       const nextArg = argv[i + 1];
       if (nextArg && !nextArg.startsWith('-')) {
         resumeFromWorkspace = nextArg;
+        i++;
+      }
+    } else if (arg === '--prior-approval') {
+      const nextArg = argv[i + 1];
+      if (nextArg && !nextArg.startsWith('-')) {
+        priorExploitApproval = nextArg;
         i++;
       }
     } else if (arg === '--pipeline-testing') {
@@ -368,6 +374,7 @@ function parseCliArgs(argv: string[]): CliArgs {
     ...(configPath && { configPath }),
     ...(customerOutputPath && { customerOutputPath }),
     ...(resumeFromWorkspace && { resumeFromWorkspace }),
+    ...(priorExploitApproval && { priorExploitApproval }),
   };
 }
 
@@ -621,6 +628,7 @@ function buildPipelineInput(
     ...(args.configPath && { configPath: args.configPath }),
     ...(args.pipelineTestingMode && { pipelineTestingMode: args.pipelineTestingMode }),
     ...(workspace.isResume && args.resumeFromWorkspace && { resumeFromWorkspace: args.resumeFromWorkspace }),
+    ...(workspace.isResume && args.priorExploitApproval && { priorExploitApproval: args.priorExploitApproval }),
     ...(workspace.terminatedWorkflows.length > 0 && { terminatedWorkflows: workspace.terminatedWorkflows }),
     ...(args.customerOutputPath !== undefined && { customerOutputPath: args.customerOutputPath }),
     ...(orchestration.agenticSast !== undefined && { agenticSast: orchestration.agenticSast }),

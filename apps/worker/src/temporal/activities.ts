@@ -55,8 +55,6 @@ import { RenumberError } from '../services/exact-output-commit.js';
 import {
   type ExploitReviewMeta,
   filterQueueDocument,
-  type PriorApproval,
-  parseApprovalRecord,
   partitionExclusions,
   type ReviewFinding,
   renderExcludedEvidenceSection,
@@ -65,6 +63,7 @@ import {
   toReviewFinding,
 } from '../services/exploit-approval.js';
 import { ExploitationCheckerService } from '../services/exploitation-checker.js';
+import { findingDigest } from '../services/finding-digest.js';
 import { renderFindingsFromQueues } from '../services/findings-renderer.js';
 import { executeGitCommandWithRetry, readCommittedFile } from '../services/git-manager.js';
 import { pdfProvenanceIsCurrent } from '../services/pdf-renderer.js';
@@ -763,6 +762,8 @@ export interface ExploitReviewPacketResult {
   readonly findingCount: number;
   readonly idsByClass: Record<string, string[]>;
   readonly packetFile: string;
+  /** Content digest of each finding the packet showed, keyed by ID. */
+  readonly findingDigests: Record<string, string>;
 }
 
 /** Same container path the customer-copy mount uses; only written when `-o` mounted it. */
@@ -786,6 +787,7 @@ export async function writeExploitReviewPacket(
   const dir = deliverablesDir(input.repoPath, input.deliverablesSubdir);
   const findings: ReviewFinding[] = [];
   const idsByClass: Record<string, string[]> = {};
+  const entriesById = new Map<string, unknown[]>();
   for (const vulnClass of classes) {
     const queuePath = path.join(dir, `${vulnClass}_exploitation_queue.json`);
     const ids: string[] = [];
@@ -796,6 +798,7 @@ export async function writeExploitReviewPacket(
         if (finding === undefined) continue;
         findings.push(finding);
         ids.push(finding.id);
+        entriesById.set(finding.id, [...(entriesById.get(finding.id) ?? []), { vulnClass, entry }]);
       }
     }
     idsByClass[vulnClass] = ids;
@@ -808,10 +811,17 @@ export async function writeExploitReviewPacket(
     findings,
   });
   await writeGateFile(input, REVIEW_PACKET_FILE, `exploit-review-${input.sessionId}.md`, packet);
-  return { findingCount: findings.length, idsByClass, packetFile: REVIEW_PACKET_FILE };
+  const findingDigests = Object.fromEntries(
+    [...entriesById].map(([id, entries]) => [id, findingDigest(entries.length === 1 ? entries[0] : entries)]),
+  );
+  return { findingCount: findings.length, idsByClass, packetFile: REVIEW_PACKET_FILE, findingDigests };
 }
 
-/** Durable audit record of the reviewer's decision, next to the packet it answered. */
+/**
+ * Audit record of the reviewer's decision, next to the packet it answered. Nothing reads it back:
+ * agents can write to the workspace, so a resume takes the earlier decision from the copy
+ * `shannon approve` keeps on the host.
+ */
 export async function recordExploitApproval(
   input: ActivityInput,
   decision: {
@@ -820,11 +830,11 @@ export async function recordExploitApproval(
     readonly reviewer?: string;
     readonly decidedAt: number;
     readonly findingCount: number;
-    readonly packetIds: readonly string[];
+    readonly findingDigests: Readonly<Record<string, string>>;
   },
 ): Promise<void> {
   const record = {
-    schema_version: 1,
+    schema_version: 2,
     workspace: input.sessionId,
     workflow_id: input.workflowId,
     target: input.webUrl,
@@ -832,7 +842,7 @@ export async function recordExploitApproval(
     excluded_ids: decision.excludedIds,
     reviewer: decision.reviewer ?? null,
     finding_count: decision.findingCount,
-    packet_ids: decision.packetIds,
+    finding_digests: decision.findingDigests,
     decided_at: new Date(decision.decidedAt).toISOString(),
   };
   await writeGateFile(
@@ -841,16 +851,6 @@ export async function recordExploitApproval(
     `exploit-approval-${input.sessionId}.json`,
     `${JSON.stringify(record, null, 2)}\n`,
   );
-}
-
-/**
- * The decision an earlier run of this workspace recorded, or null when there is none or it is
- * unreadable. A resume reuses it only when it covers every finding now queued.
- */
-export async function loadExploitApproval(input: ActivityInput): Promise<PriorApproval | null> {
-  const recordPath = path.join(generateInternalPath(buildSessionMetadata(input)), APPROVAL_RECORD_FILE);
-  if (!(await fileExists(recordPath))) return null;
-  return parseApprovalRecord(await fs.readFile(recordPath, 'utf8')) ?? null;
 }
 
 export async function runInjectionExploitAgent(input: ActivityInput): Promise<AgentMetrics> {

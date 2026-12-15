@@ -16,6 +16,7 @@ import {
   WorkflowUpdateFailedError,
 } from '@temporalio/client';
 import { EXPLOIT_APPROVAL_UPDATE } from './approval.js';
+import type { ApprovalAck } from './approval-store.js';
 import { ACTIVITY_TO_PROGRESS, type PipelineState } from './scan/pipeline.js';
 
 const ADDRESS = '127.0.0.1:7233';
@@ -182,7 +183,7 @@ export async function describeWorkflowLifecycle(workflowId: string): Promise<Wor
 }
 
 export type ExploitDecisionResult =
-  | { readonly kind: 'accepted'; readonly ack: { approved: boolean; excludedIds: string[] } }
+  | { readonly kind: 'accepted'; readonly ack: ApprovalAck }
   | { readonly kind: 'refused'; readonly message: string }
   | { readonly kind: 'not-found' };
 
@@ -199,7 +200,7 @@ export async function sendExploitDecision(
   try {
     const ack = await client.workflow
       .getHandle(workflowId)
-      .executeUpdate<{ approved: boolean; excludedIds: string[] }, [unknown]>(EXPLOIT_APPROVAL_UPDATE, {
+      .executeUpdate<ApprovalAck, [unknown]>(EXPLOIT_APPROVAL_UPDATE, {
         args: [decision],
       });
     return { kind: 'accepted', ack };

@@ -49,11 +49,14 @@ export function approvalLines(approval: ExploitApprovalView | undefined, context
     ];
   }
 
-  const by = approval.reviewer === undefined ? '' : ` by ${approval.reviewer}`;
+  // Worker-supplied text reaches the terminal, so only values of the expected shape are printed.
+  const reviewer = approval.reviewer !== undefined && REVIEWER.test(approval.reviewer) ? approval.reviewer : undefined;
+  const excludedIds = approval.excludedIds.filter((id) => FINDING_ID.test(id));
+  const by = reviewer === undefined ? '' : ` by ${reviewer}`;
   if (approval.status === 'rejected') {
     return [`Exploitation rejected${by}: all ${approval.findingCount} ${noun} skipped. Analysis report only.`];
   }
-  const excluded = approval.excludedIds.length === 0 ? 'no exclusions' : `excluded ${approval.excludedIds.join(', ')}`;
+  const excluded = excludedIds.length === 0 ? 'no exclusions' : `excluded ${excludedIds.join(', ')}`;
   return [`Exploitation approved${by}: ${approval.findingCount} ${noun}, ${excluded}.`];
 }
 
