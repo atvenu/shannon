@@ -1,0 +1,19 @@
+{
+  "providers": {
+    "amazon-bedrock": {
+      "models": [
+        {
+          "id": "us.zai.glm-5.4",
+          "name": "GLM-5.4 (US)",
+          "api": "bedrock-converse-stream",
+          "reasoning": true,
+          "input": ["text"],
+          "contextWindow": 1000000,
+          "maxTokens": 128000,
+          "cost": { "input": 1.848, "output": 5.808, "cacheRead": 0.3432, "cacheWrite": 2.31 },
+          "compat": { "supportsStrictMode": true }
+        }
+      ]
+    }
+  }
+}

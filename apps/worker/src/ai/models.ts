@@ -7,7 +7,8 @@
 /**
  * Model selection and resolution for the pi harness.
  *
- * One model runs the entire workflow. Users name it with a single setting:
+ * One model runs the workflow unless SHANNON_AI_MODEL_OVERRIDES swaps it for named agents
+ * (see `model-overrides.ts`). Users name the scan model with a single setting:
  *
  *   SHANNON_AI_MODEL=<provider>:<model-id>
  *
@@ -40,6 +41,7 @@ import path from 'node:path';
 import type { Api, Credential, CredentialInfo, CredentialStore, Model } from '@earendil-works/pi-ai';
 import { getAgentDir, ModelRuntime } from '@earendil-works/pi-coding-agent';
 import { MODELS_CONFIG_PATH } from '../paths.js';
+import { envModelOverrides, overrideModelId } from './model-overrides.js';
 
 /**
  * Providers Shannon curates with their own credential variables, config sections,
@@ -117,9 +119,15 @@ export function parseModelSpec(spec: string): ModelSpec {
   return { providerId, modelId };
 }
 
-/** Resolve the run's model from SHANNON_AI_MODEL, falling back to the default. */
-export function resolveModelSpec(): ModelSpec {
-  return parseModelSpec(process.env.SHANNON_AI_MODEL || DEFAULT_MODEL_SPEC);
+/**
+ * Resolve the run's model from SHANNON_AI_MODEL, falling back to the default. With a `key`
+ * (an agent name or `sast:<stage>`), a matching SHANNON_AI_MODEL_OVERRIDES entry swaps the
+ * model id; the provider never changes.
+ */
+export function resolveModelSpec(key?: string): ModelSpec {
+  const spec = parseModelSpec(process.env.SHANNON_AI_MODEL || DEFAULT_MODEL_SPEC);
+  const override = overrideModelId(key, envModelOverrides());
+  return override ? { ...spec, modelId: override } : spec;
 }
 
 export interface ProviderCredentials {
@@ -279,11 +287,11 @@ export function resolveModel(
 }
 
 /**
- * Resolve SHANNON_AI_MODEL, build a ModelRuntime primed with the provider's
- * credential, and look the model up in it.
+ * Resolve SHANNON_AI_MODEL (or the override for `key`), build a ModelRuntime primed with the
+ * provider's credential, and look the model up in it.
  */
-export async function resolveModelSelection(): Promise<ModelSelection> {
-  const { providerId, modelId } = resolveModelSpec();
+export async function resolveModelSelection(key?: string): Promise<ModelSelection> {
+  const { providerId, modelId } = resolveModelSpec(key);
   const credentials = resolveProviderCredentials(providerId);
 
   const mountedPiAuth = piAuthPresent();

@@ -6,7 +6,9 @@
 
 import { resolve } from 'node:path';
 import { Type } from 'typebox';
-import type { AgenticSastResearchReduction } from '../../types.js';
+import { CapellaAgentError } from '../../../pi/capella-agent-executor.js';
+import type { CapellaAgentResponse } from '../../../pi/capella-agent-types.js';
+import type { AgenticSastResearchReduction, CapellaUsage } from '../../types.js';
 import {
   addUsage,
   buildFingerprint,
@@ -45,7 +47,8 @@ import {
 
 const AUDIT_MAX_TURNS = 200;
 const TRIAGE_MAX_TURNS = 100;
-const TRIAGE_REPAIR_POLICY_VERSION = 1;
+export const TRIAGE_BATCH_MAX_FILES = 100;
+const TRIAGE_REPAIR_POLICY_VERSION = 2;
 
 interface TriageCheckpoint {
   readonly batchId: string;
@@ -126,14 +129,66 @@ function compareText(left: string, right: string): number {
   return 0;
 }
 
-function batchFiles(files: readonly string[]): string[][] {
+export function batchFiles(files: readonly string[]): string[][] {
   if (files.length === 0) return [];
-  // At most one batch per triage worker. Batch membership feeds the checkpoint
+  // One batch per triage worker, capped so a large repository cannot hand one session more files
+  // than it can classify within TRIAGE_MAX_TURNS. Batch membership feeds the checkpoint
   // fingerprints, so for a given file set and concurrency the batches are stable.
-  const size = Math.max(1, Math.ceil(files.length / CAPELLA_TRIAGE_CONCURRENCY));
+  const size = Math.min(TRIAGE_BATCH_MAX_FILES, Math.max(1, Math.ceil(files.length / CAPELLA_TRIAGE_CONCURRENCY)));
   const batches: string[][] = [];
   for (let index = 0; index < files.length; index += size) batches.push(files.slice(index, index + size));
   return batches;
+}
+
+export type TriagePass = 'primary' | 'repair';
+
+export interface TriageBatchOutcome {
+  readonly classifications: TriageResult['classifications'];
+  readonly usage: CapellaUsage;
+}
+
+/**
+ * A triage session that runs out of turns never submitted a result, so it is treated as an empty
+ * response: its files fall to the repair pass, or stay unclassified as a disclosed reduction,
+ * instead of failing the whole research stage.
+ */
+async function runTriageSession(
+  runSession: (pass: TriagePass, files: readonly string[]) => Promise<CapellaAgentResponse<TriageResult>>,
+  pass: TriagePass,
+  files: readonly string[],
+): Promise<CapellaAgentResponse<TriageResult | undefined>> {
+  try {
+    return await runSession(pass, files);
+  } catch (error) {
+    if (!(error instanceof CapellaAgentError) || error.code !== 'TURN_LIMIT') throw error;
+    return { output: undefined, usage: error.usage ?? ZERO_CAPELLA_USAGE };
+  }
+}
+
+/**
+ * Classify one batch: a primary session, then one repair session for any assigned file the primary
+ * left unclassified. A response can remain invalid or incomplete after the repair session; only
+ * usable classifications are returned and the coverage summary discloses the remaining reduction.
+ */
+export async function classifyTriageBatch(
+  files: readonly string[],
+  runSession: (pass: TriagePass, files: readonly string[]) => Promise<CapellaAgentResponse<TriageResult>>,
+): Promise<TriageBatchOutcome> {
+  const primaryResponse = await runTriageSession(runSession, 'primary', files);
+  let usage = primaryResponse.usage;
+  let classifications = isTriageResult(primaryResponse.output)
+    ? usableClassifications(files, primaryResponse.output.classifications)
+    : [];
+  const missingFiles = missingAssignedFiles(files, classifications);
+  if (missingFiles.length > 0) {
+    const repairResponse = await runTriageSession(runSession, 'repair', missingFiles);
+    if (isTriageResult(repairResponse.output)) {
+      const repaired = usableClassifications(missingFiles, repairResponse.output.classifications);
+      classifications = usableClassifications(files, [...classifications, ...repaired]);
+    }
+    usage = addUsage(usage, repairResponse.usage);
+  }
+  return { classifications, usage };
 }
 
 function missingAssignedFiles(
@@ -342,55 +397,33 @@ export async function runResearchStage(
     );
     if (cached) return { value: cached.value, usage: cached.usage, reused: true };
 
-    const userPrompt = `${triageBasePrompt}\n\nAssigned files:\n${batch.files.map((file) => `- ${file}`).join('\n')}`;
-    const primaryResponse = await runtime.executor.run<TriageResult>({
-      stage: 'research',
-      role: 'small',
-      cwd: input.repoPath,
-      systemPrompt: 'You are a rapid triage auditor. Classify every assigned file and optimize for recall.',
-      userPrompt,
-      maxTurns: TRIAGE_MAX_TURNS,
-      timeoutMs: input.timeoutMs,
-      tools: runtime.repositoryTools,
-      outputSchema: Type.Unsafe(TRIAGE_SCHEMA),
-      signal: runtime.signal,
-      sessionLabel,
-    });
-    let usage = primaryResponse.usage;
-    const primaryIsValid = isTriageResult(primaryResponse.output);
-    let classifications = primaryIsValid
-      ? usableClassifications(batch.files, primaryResponse.output.classifications)
-      : [];
-    const missingFiles = missingAssignedFiles(batch.files, classifications);
-    if (missingFiles.length > 0) {
-      const repairPrompt = [
-        triageBasePrompt,
-        'Repair pass: the previous session was invalid or omitted the assigned files below. Classify every listed file.',
-        missingFiles.map((file) => `- ${file}`).join('\n'),
-      ].join('\n\n');
-      const repairResponse = await runtime.executor.run<TriageResult>({
+    const { classifications, usage } = await classifyTriageBatch(batch.files, (pass, files) => {
+      const userPrompt =
+        pass === 'primary'
+          ? `${triageBasePrompt}\n\nAssigned files:\n${files.map((file) => `- ${file}`).join('\n')}`
+          : [
+              triageBasePrompt,
+              'Repair pass: the previous session was invalid or omitted the assigned files below. Classify every listed file.',
+              files.map((file) => `- ${file}`).join('\n'),
+            ].join('\n\n');
+      return runtime.executor.run<TriageResult>({
         stage: 'research',
         role: 'small',
         cwd: input.repoPath,
-        systemPrompt: 'You are a rapid triage repair auditor. Classify every assigned file and optimize for recall.',
-        userPrompt: repairPrompt,
+        systemPrompt:
+          pass === 'primary'
+            ? 'You are a rapid triage auditor. Classify every assigned file and optimize for recall.'
+            : 'You are a rapid triage repair auditor. Classify every assigned file and optimize for recall.',
+        userPrompt,
         maxTurns: TRIAGE_MAX_TURNS,
         timeoutMs: input.timeoutMs,
         tools: runtime.repositoryTools,
         outputSchema: Type.Unsafe(TRIAGE_SCHEMA),
         signal: runtime.signal,
-        sessionLabel: `${sessionLabel} repair`,
+        sessionLabel: pass === 'primary' ? sessionLabel : `${sessionLabel} repair`,
       });
-      if (isTriageResult(repairResponse.output)) {
-        const repaired = usableClassifications(missingFiles, repairResponse.output.classifications);
-        classifications = usableClassifications(batch.files, [...classifications, ...repaired]);
-      }
-      usage = addUsage(usage, repairResponse.usage);
-    }
+    });
 
-    // A primary or repair response can remain invalid or incomplete after the one repair session.
-    // Publish only usable classifications and let the deterministic coverage summary disclose the
-    // remaining reduction.
     const value: TriageCheckpoint = {
       batchId: batch.batchId,
       files: [...batch.files],

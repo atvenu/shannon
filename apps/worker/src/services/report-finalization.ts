@@ -23,6 +23,7 @@ import type { ReconciliationClass } from '../types/reconciliation.js';
 import { isOrderedPartialReasonSet, type PartialReason } from '../types/run-state.js';
 import type { ExactOutputCommit, ExactOutputFile } from './exact-output-commit.js';
 import { writeAndCommitExactFiles } from './exact-output-commit.js';
+import type { ExploitReviewMeta } from './exploit-approval.js';
 import { orderFindings } from './finding-order.js';
 import { readCommittedFile, withGitRepoLock } from './git-manager.js';
 import { type PdfProvenance, pdfProvenanceIsCurrent, readPdfProvenance, renderReportPdf } from './pdf-renderer.js';
@@ -179,6 +180,7 @@ function canonicalizeReport(args: {
   readonly exploit: boolean;
   readonly partialReasons: readonly PartialReason[];
   readonly reconciliationFailedClasses?: readonly ReconciliationClass[];
+  readonly exploitReview?: ExploitReviewMeta;
 }): ReportData {
   if (!isOrderedPartialReasonSet(args.partialReasons)) {
     throw new ReportFinalizationIntegrityError('finalization-partial-reasons-invalid');
@@ -193,12 +195,15 @@ function canonicalizeReport(args: {
   ) {
     throw new ReportFinalizationIntegrityError('finalization-failed-class-set-mismatch');
   }
+  // The review decision is workflow-owned: drop any value the model wrote, then use the record's.
+  const { exploit_review: _modelAuthored, ...meta } = args.report.report_meta;
   return {
     ...args.report,
     report_meta: {
-      ...args.report.report_meta,
+      ...meta,
       exploit: args.exploit,
       coverage: buildReportCoverage(args.partialReasons),
+      ...(args.exploitReview !== undefined && { exploit_review: args.exploitReview }),
     },
     findings: orderFindings(args.report.findings),
     reconciliation_failed: [...reconciliationFailed],
@@ -347,6 +352,8 @@ export async function finalizeReport(args: {
   /** Durable provenance from an earlier successful PDF publication, when available. */
   readonly priorPdfProvenance?: PdfProvenance;
   readonly afterCommit?: (commit: { commitHash: string; changedPaths: readonly string[] }) => void | Promise<void>;
+  /** The pre-exploitation review decision, when the scan had a gate. */
+  readonly exploitReview?: ExploitReviewMeta;
 }): Promise<FinalizeReportResult> {
   const warnings: string[] = [];
   const finalized = await withGitRepoLock(async () => {
@@ -361,6 +368,7 @@ export async function finalizeReport(args: {
       ...(args.reconciliationFailedClasses !== undefined && {
         reconciliationFailedClasses: args.reconciliationFailedClasses,
       }),
+      ...(args.exploitReview !== undefined && { exploitReview: args.exploitReview }),
     });
     const canonicalJson = `${JSON.stringify(canonicalReport, null, 2)}\n`;
     const markdown = renderReport(canonicalReport);

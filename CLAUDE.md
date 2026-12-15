@@ -67,6 +67,10 @@ npx @keygraph/shannon setup
 ./shannon status [<workspace>]        # Live phase/agent progress of one scan, read from Temporal (redraws, then exits; same default target)
 # Dashboard: http://localhost:8233
 
+# Pre-exploitation approval (exploit-mode scans pause after analysis)
+./shannon approve [<workspace>] [--exclude ID,ID] [--reviewer <name>]   # Release exploitation, optionally withholding findings
+./shannon reject [<workspace>] [--reviewer <name>]                      # Skip exploitation; the report states it
+
 # Stop
 ./shannon stop [<workspace>]          # Stop one scan (default: the single running scan; confirms first; --yes/-y to skip)
 ./shannon stop --all                  # Stop all running scans (Temporal stays up; confirms first)
@@ -101,7 +105,8 @@ apps/worker/     — @shannon/worker (private, Temporal worker + pipeline logic)
 ### CLI Package (`apps/cli/`)
 Published as `@keygraph/shannon` on npm. Contains Docker orchestration and a direct `@temporalio/client` integration for read-only status plus bounded workflow lifecycle operations; no worker/pipeline business logic or prompts. Bundled with tsdown for single-file ESM output (deps stay external).
 
-- `apps/cli/src/index.ts` — CLI dispatcher (`setup`, `start`, `stop`, `reset`, `logs`, `status`, `scans`, `build`, `version`)
+- `apps/cli/src/index.ts` — CLI dispatcher (`setup`, `start`, `stop`, `reset`, `logs`, `status`, `scans`, `approve`, `reject`, `build`, `version`)
+- `apps/cli/src/approval.ts`, `apps/cli/src/commands/approve.ts` — Approval gate: `--exclude` parsing, status lines, the `status --json` projection, and `sendExploitDecision` (sends the `exploitApproval` update)
 - `apps/cli/src/temporal-client.ts` — `@temporalio/client` integration: connects to the frontend on `127.0.0.1:7233` (published by compose), provides `describeScan` (status + `pendingActivities` → running agents), `queryProgress` (live `getProgress` query → `PipelineState`), `getTerminalOutcome` (workflow `result()`), and bounded lifecycle RPCs for `stop`. `stop` requests cancellation first, waits up to 10 seconds, then requests termination only when necessary and verifies closure within a bounded window. No worker of its own; scans are visible within Temporal's retention window, which `ensureInfra` (`apps/cli/src/docker.ts`) converges to `168h` (7 days) on every successful `shannon start`; override with `SHANNON_TEMPORAL_RETENTION` (a positive whole-hour value like `72h`)
 - `apps/cli/src/scan/` — `status` rendering: `pipeline.ts` (static phase/agent plan + `run*Agent` activity-type→agent map + mirrored `PipelineState`/`AgentMetrics` types; keep in sync with the worker), `derive.ts` (pure phase/agent state derivation shared by the tree and `--json`), `render.ts` (one renderer for both the live query state and the terminal result). The tree shows model work only: every row is an agent, an Agentic SAST stage, or a report step that is currently running or failed. Reconciliation is model work owned by a class, so its wall time renders as a trailing `+ duration` on that class's exploitation row (its analysis row when `exploit: false`) rather than as a row of its own; deterministic bookkeeping stages (`report:*` renumber/assemble/finalize/surface) never appear once they complete. `DerivedPhase.children` (renders sub-rows) and `DerivedPhase.meta` (`duration` vs a `k/N done` tally) are independent — Agentic SAST lists stages under a duration, exploitation lists classes under a tally
 - `apps/cli/src/mode.ts` — Auto-detection: local mode if `SHANNON_LOCAL=1` env var is set
@@ -146,13 +151,16 @@ Durable workflow orchestration with crash recovery, queryable progress, intellig
 - `apps/worker/src/temporal/activity-logger.ts` — `TemporalActivityLogger` implementation of `ActivityLogger` interface
 - `apps/worker/src/temporal/summary-mapper.ts` — Maps `PipelineSummary` to `WorkflowSummary`
 - `apps/worker/src/temporal/worker.ts` — Combined worker + client entry point (per-invocation task queue, submits workflow, waits for result)
-- `apps/worker/src/temporal/shared.ts` — Types, interfaces, query definitions
+- `apps/worker/src/temporal/shared.ts` — Types, interfaces, query and update definitions (`exploitApproval`)
+- `apps/worker/src/services/exploit-approval.ts` — Approval gate's pure logic: request validation, review packet, exclusion helpers, and report lines. It imports nothing at runtime, so the workflow bundle can load it
+- A new activity must be added to both `PENTEST_ACTIVITY_NAMES` and `pentestActivities` in `worker.ts` (a load-time check compares them) and to `OPERATION_ACTIVITY_PROGRESS` in `apps/cli/src/scan/pipeline.ts`
 ### Five-Phase Pipeline
 
 1. **Pre-Recon** (`pre-recon`) — Source code analysis to build the architectural baseline
 2. **Recon** (`recon`) — Attack surface mapping from initial findings
 3. **Vulnerability Analysis** (5 parallel agents) — injection, xss, auth, authz, ssrf
-4. **Exploitation** (5 parallel agents, conditional) — Exploits confirmed vulnerabilities
+   - **Pre-exploitation approval** — once every lane has finished analysis and reconciliation, `awaitExploitApproval` writes a review packet (`writeExploitReviewPacket`) and waits on the `exploitApproval` Temporal update sent by `shannon approve`/`reject`. The validator refuses unknown IDs, a second decision, and any decision while not waiting. Exclusions travel on `ActivityInput.exploitExclusions`: the exploit agent reads a filtered copy of its queue (the committed reconciled queue is restored afterwards and stays what the report reads), the collector drops excluded IDs, and the prompt gets a `<reviewer_exclusions>` block. `ActivityInput.exploitReview` carries the decision into report canonicalization. A resume reuses the decision in `.shannon/exploit-approval.json` (`loadExploitApproval`) when its `packet_ids` cover every queued finding, and `restorePriorDecision` restores it before reporting. See `docs/exploit-approval.md`
+4. **Exploitation** (5 parallel agents, conditional) — Exploits confirmed vulnerabilities within the approved scope
 5. **Reporting** (`report`) — Executive-level security report
 
 Around those phases:

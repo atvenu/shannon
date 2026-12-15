@@ -23,7 +23,9 @@ Potential mutative effects include:
 - Generating unexpected outbound traffic
 - Writing exploit artifacts to reports or deliverables
 
-For maximum isolation, run Shannon inside a disposable virtual machine.
+For maximum isolation, run Shannon inside a disposable virtual machine. On macOS, the [network-restricted sandbox](sandbox.md) limits container egress to the model provider and the target.
+
+Exploitation does not start until a person approves it. Review the packet at the [pre-exploitation approval](exploit-approval.md) gate, and exclude findings whose exploitation would cause unacceptable side effects.
 
 ## LLM and Automation Caveats
 

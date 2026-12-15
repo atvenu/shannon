@@ -16,6 +16,8 @@ Use this file as the concise entry point for AI agents and LLMs reading this rep
 - [Platforms and Networking](docs/platforms.md): Windows/WSL2, Linux, macOS, Docker networking, local applications, and custom hostnames.
 - [Workspaces and Resuming](docs/workspaces.md): Workspace storage, naming, resuming interrupted scans, and examples.
 - [Safety and Limitations](docs/safety.md): Authorized-use requirements, non-production guidance, mutative effects, model caveats, scope limits, cost, and performance.
+- [Pre-exploitation Approval](docs/exploit-approval.md): The review gate between analysis and exploitation, the review packet, `approve` and `reject` with exclusions, decision records, and how decisions appear in the report.
+- [Network-restricted Sandbox](docs/sandbox.md): Running Shannon in a Lima VM on macOS with container egress limited to Amazon Bedrock and allowed target ports.
 - [Coverage and Roadmap](docs/coverage-roadmap.md): Current Shannon coverage and roadmap direction.
 
 ## Experimental

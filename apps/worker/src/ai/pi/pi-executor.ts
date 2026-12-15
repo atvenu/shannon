@@ -271,7 +271,7 @@ export async function runPiPrompt(
 
   // 4. Resolve model + auth, then assemble the tool set (universal task/todo tools
   //    plus any caller-supplied collector/submit tools).
-  const selection = await resolveModelSelection();
+  const selection = await resolveModelSelection(agentName ?? undefined);
   const resourceLoader = await buildResourceLoader(sourceDir, logger, agentName);
   const agentNameCandidate = agentName ?? '';
   const parentAgentName = isLoggableAgentName(agentNameCandidate) ? agentNameCandidate : 'pre-recon';

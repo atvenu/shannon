@@ -61,12 +61,14 @@ import {
   initDeliverableGit,
   initializeDurableScanState,
   initializeReportProgress,
+  loadExploitApproval,
   loadResumeState,
   logPhaseTransition,
   logWorkflowComplete,
   persistCanonicalReportProgress,
   persistFinalizedReportProgress,
   persistMiscellaneousOutcome,
+  recordExploitApproval,
   recordResumeAttempt,
   registerResumeAttempt,
   renumberClassFindings,
@@ -92,6 +94,7 @@ import {
   surfaceReportOutputs,
   syncCodePathDenyRules,
   syncPlaywrightStealthConfig,
+  writeExploitReviewPacket,
 } from './activities.js';
 import { createReconciliationActivityRegistry } from './reconcile-activities.js';
 import type { AgenticSastInput, PipelineInput, PipelineProgress, PipelineState } from './shared.js';
@@ -172,6 +175,9 @@ export const PENTEST_ACTIVITY_NAMES = Object.freeze([
   'logPhaseTransition',
   'logWorkflowComplete',
   'saveCheckpoint',
+  'writeExploitReviewPacket',
+  'recordExploitApproval',
+  'loadExploitApproval',
 ] as const);
 
 export const pentestActivities = Object.freeze({
@@ -213,6 +219,9 @@ export const pentestActivities = Object.freeze({
   logPhaseTransition,
   logWorkflowComplete,
   saveCheckpoint,
+  writeExploitReviewPacket,
+  recordExploitApproval,
+  loadExploitApproval,
 });
 
 const registeredPentestNames = Object.keys(pentestActivities).sort();

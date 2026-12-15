@@ -384,10 +384,21 @@ export async function start(args: StartArgs): Promise<void> {
 
   // 5. Pre-create overlay mount points (:ro mounts cannot create them).
   const shannonDir = path.join(repo.hostPath, '.shannon');
-  for (const dir of ['deliverables', 'scratchpad', '.playwright-cli']) {
-    fs.mkdirSync(path.join(shannonDir, dir), { recursive: true });
+  const mountPoints = [
+    ...['deliverables', 'scratchpad', '.playwright-cli'].map((dir) => path.join(shannonDir, dir)),
+    path.join(repo.hostPath, '.playwright'),
+  ];
+  try {
+    for (const dir of mountPoints) fs.mkdirSync(dir, { recursive: true });
+  } catch {
+    // A repository mounted read-only (the network-restricted sandbox does this) cannot get them here.
+    spinner.error('Could not create Shannon folders in the repository');
+    fail(
+      `The repository at ${repo.hostPath} is not writable, and these folders must exist in it:`,
+      ...mountPoints.map((dir) => `  ${path.relative(repo.hostPath, dir)}`),
+      'Create them where the repository is writable. In the sandbox, run on the Mac: sandbox/setup.sh retarget --code <path>',
+    );
   }
-  fs.mkdirSync(path.join(repo.hostPath, '.playwright'), { recursive: true });
   const worktreeGit = prepareWorktreeGitMounts(repo, internalPath);
 
   // 6. Create the validated customer-copy destination, if configured.

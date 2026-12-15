@@ -36,12 +36,20 @@ import {
 } from '@earendil-works/pi-coding-agent';
 import { glob } from 'zx';
 import {
+  envModelOverrides,
+  MODEL_OVERRIDES_ENV,
+  type ModelOverride,
+  modelOverrideKeys,
+  unmatchedOverridePatterns,
+} from '../ai/model-overrides.js';
+import {
   type CuratedProviderId,
   createModelRuntime,
   GENERIC_API_KEY_ENV,
   type ModelSpec,
   modelsConfigPath,
   PI_CATALOG_URL,
+  type ProviderCredentials,
   piAuthPresent,
   resolveModel,
   resolveModelSpec,
@@ -395,6 +403,73 @@ async function validateCredentials(logger: ActivityLogger): Promise<Result<void,
   const probe = await probeCredentialsWithPi(baseModel, modelRuntime, authType);
   if (isErr(probe)) return probe;
   logger.info(`${authType} OK`);
+
+  // 5. Per-agent overrides: every key must name a real agent or stage, and every override
+  //    model gets the same registry check and real request as the scan model.
+  return validateModelOverrides(spec, modelRuntime, credentials, authType, logger);
+}
+
+async function validateModelOverrides(
+  spec: ModelSpec,
+  modelRuntime: ModelRuntime,
+  credentials: ProviderCredentials,
+  authType: string,
+  logger: ActivityLogger,
+): Promise<Result<void, PentestError>> {
+  let overrides: ModelOverride[];
+  try {
+    overrides = envModelOverrides();
+  } catch (error) {
+    return err(
+      new PentestError(
+        error instanceof Error ? error.message : String(error),
+        'config',
+        false,
+        {},
+        ErrorCode.MODEL_NOT_FOUND,
+      ),
+    );
+  }
+  if (overrides.length === 0) return ok(undefined);
+
+  const knownKeys = modelOverrideKeys();
+  const unmatched = unmatchedOverridePatterns(overrides, knownKeys);
+  if (unmatched.length > 0) {
+    return err(
+      new PentestError(
+        `${MODEL_OVERRIDES_ENV} has keys that match no agent or Agentic SAST stage: ${unmatched.join(', ')}. Known keys: ${knownKeys.join(', ')}.`,
+        'config',
+        false,
+        { unmatched },
+        ErrorCode.MODEL_NOT_FOUND,
+      ),
+    );
+  }
+
+  for (const override of overrides) {
+    logger.info(`Model override: ${override.pattern} -> ${spec.providerId}:${override.modelId}`);
+  }
+
+  const overrideModelIds = new Set(overrides.map((override) => override.modelId));
+  overrideModelIds.delete(spec.modelId);
+  for (const modelId of overrideModelIds) {
+    const model = resolveModel(modelRuntime, spec.providerId, modelId, credentials.baseUrl);
+    if (!model) {
+      return err(
+        new PentestError(
+          `Model not found in pi registry: provider="${spec.providerId}" model="${modelId}" (from ${MODEL_OVERRIDES_ENV}). Browse valid models at ${PI_CATALOG_URL}, or define it with --models-config.`,
+          'config',
+          false,
+          { providerId: spec.providerId, modelId },
+          ErrorCode.MODEL_NOT_FOUND,
+        ),
+      );
+    }
+    logger.info(`Validating override model ${modelId} via pi...`);
+    const probe = await probeCredentialsWithPi(model, modelRuntime, authType);
+    if (isErr(probe)) return probe;
+    logger.info(`Override model ${modelId} OK`);
+  }
   return ok(undefined);
 }
 

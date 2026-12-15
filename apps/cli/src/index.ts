@@ -9,7 +9,9 @@
  * in the current working directory.
  */
 
+import { parseExcludeList } from './approval.js';
 import { ArgError, parseArgs, YES_FLAGS } from './args.js';
+import { decideExploitation } from './commands/approve.js';
 import { build } from './commands/build.js';
 import { logs } from './commands/logs.js';
 import { reset } from './commands/reset.js';
@@ -114,6 +116,8 @@ function renderUsage(prefix: string, mode: Mode): string {
       'Live phase/agent progress of one scan (default: running or most recent)',
     ],
     [`${prefix} scans [--json]`, 'List running and completed scans'],
+    [`${prefix} approve [<workspace>] [--exclude ID,ID]`, 'Approve exploitation at the review gate'],
+    [`${prefix} reject [<workspace>]`, 'Skip exploitation at the review gate'],
     ...(mode === 'local' ? [[`${prefix} build [--no-cache]`, 'Build worker image'] as const] : []),
     [`${prefix} version [--json]`, 'Show version'],
     [`${prefix} help`, 'Show this help'],
@@ -409,6 +413,24 @@ async function main(): Promise<void> {
     case 'scans': {
       const { flags } = parseArgs(rest, { booleans: { json: ['--json'] } });
       scans({ json: !!flags.json });
+      break;
+    }
+    case 'approve':
+    case 'reject': {
+      const approved = command === 'approve';
+      const { values, positionals } = parseArgs(rest, {
+        values: approved ? { exclude: ['--exclude'], reviewer: ['--reviewer'] } : { reviewer: ['--reviewer'] },
+        maxPositionals: 1,
+      });
+      const usage = approved
+        ? `Usage: ${commandPrefix()} approve [<workspace>] [--exclude ID,ID] [--reviewer <name>]`
+        : `Usage: ${commandPrefix()} reject [<workspace>] [--reviewer <name>]`;
+      const workspaceId = resolveViewingWorkspace(positionals[0], usage);
+      await decideExploitation(workspaceId, {
+        approved,
+        excludedIds: parseExcludeList(values.exclude),
+        ...(values.reviewer !== undefined && { reviewer: values.reviewer }),
+      });
       break;
     }
     case 'setup':

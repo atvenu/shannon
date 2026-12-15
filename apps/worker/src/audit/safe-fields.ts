@@ -7,7 +7,13 @@
 import { ALL_AGENTS } from '../types/agents.js';
 import { ErrorCode, type PentestErrorType } from '../types/errors.js';
 
-export const WORKFLOW_PHASES = ['pre-recon', 'recon', 'vulnerability-exploitation', 'reporting'] as const;
+export const WORKFLOW_PHASES = [
+  'pre-recon',
+  'recon',
+  'vulnerability-exploitation',
+  'exploit-approval',
+  'reporting',
+] as const;
 export type WorkflowPhase = (typeof WORKFLOW_PHASES)[number];
 
 export const LOGGABLE_AGENT_NAMES = [...ALL_AGENTS, 'validate-authentication'] as const;

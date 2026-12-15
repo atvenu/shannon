@@ -40,6 +40,10 @@ function errorLabel(error: unknown): string {
   return (error as NodeJS.ErrnoException).code ?? error.name;
 }
 
+function customerFileName(fileNamePrefix: string | undefined, fileName: string): string {
+  return fileNamePrefix ? `${fileNamePrefix}-${fileName}` : fileName;
+}
+
 async function removeIfPresent(filePath: string): Promise<boolean> {
   try {
     await unlink(filePath);
@@ -90,12 +94,14 @@ async function surfaceProvenancedPdf(args: {
   readonly provenance: PdfProvenance | null;
   readonly logger: ActivityLogger;
   readonly copyOutput: (sourcePath: string, destinationPath: string) => Promise<void>;
+  readonly fileNamePrefix: string | undefined;
   readonly surfaced: string[];
   readonly removedStale: string[];
   readonly warnings: string[];
 }): Promise<void> {
   const sourcePath = path.join(args.deliverablesDir, ASSEMBLED_REPORT_PDF_FILENAME);
-  const destinationPath = path.join(args.customerDir, FINAL_REPORT_PDF_FILENAME);
+  const destinationName = customerFileName(args.fileNamePrefix, FINAL_REPORT_PDF_FILENAME);
+  const destinationPath = path.join(args.customerDir, destinationName);
   const sourceMatches =
     args.provenance !== null &&
     (await pdfMatchesProvenance({
@@ -107,8 +113,8 @@ async function surfaceProvenancedPdf(args: {
   if (sourceMatches) {
     try {
       await args.copyOutput(sourcePath, destinationPath);
-      args.surfaced.push(FINAL_REPORT_PDF_FILENAME);
-      args.logger.info(`Surfaced ${FINAL_REPORT_PDF_FILENAME}`);
+      args.surfaced.push(destinationName);
+      args.logger.info(`Surfaced ${destinationName}`);
     } catch (error) {
       const warning = `The PDF report could not be produced (${errorLabel(error)}). The Markdown report and the structured findings are unaffected.`;
       args.warnings.push(warning);
@@ -133,12 +139,12 @@ async function surfaceProvenancedPdf(args: {
       provenance: args.provenance,
     }));
   if (customerMatches) {
-    args.logger.info(`Preserved verified ${FINAL_REPORT_PDF_FILENAME}`);
+    args.logger.info(`Preserved verified ${destinationName}`);
     return;
   }
 
   try {
-    if (await removeIfPresent(destinationPath)) args.removedStale.push(FINAL_REPORT_PDF_FILENAME);
+    if (await removeIfPresent(destinationPath)) args.removedStale.push(destinationName);
   } catch (error) {
     const warning = `An out-of-date PDF could not be deleted (${errorLabel(error)}). Ignore any PDF in this workspace and use the Markdown report.`;
     args.warnings.push(warning);
@@ -155,6 +161,8 @@ export async function surfaceReportOutputs(args: {
   readonly customerDir: string;
   readonly logger: ActivityLogger;
   readonly copyOutput?: (sourcePath: string, destinationPath: string) => Promise<void>;
+  /** Prepended as `<prefix>-` so runs sharing one output directory keep separate reports. */
+  readonly fileNamePrefix?: string;
   /** Enables verified PDF reuse once the integration layer supplies durable provenance. */
   readonly pdfVerification?: {
     readonly canonicalReportSha256: string;
@@ -164,7 +172,7 @@ export async function surfaceReportOutputs(args: {
   const outputs: SurfaceOutput[] = [
     {
       source: ASSEMBLED_REPORT_FILENAME,
-      destination: FINAL_REPORT_MD_FILENAME,
+      destination: customerFileName(args.fileNamePrefix, FINAL_REPORT_MD_FILENAME),
       removeWhenSourceMissing: false,
     },
   ];
@@ -173,11 +181,15 @@ export async function surfaceReportOutputs(args: {
   if (args.pdfVerification === undefined) {
     outputs.push({
       source: ASSEMBLED_REPORT_PDF_FILENAME,
-      destination: FINAL_REPORT_PDF_FILENAME,
+      destination: customerFileName(args.fileNamePrefix, FINAL_REPORT_PDF_FILENAME),
       removeWhenSourceMissing: true,
     });
   }
-  outputs.push({ source: SARIF_FILENAME, destination: SARIF_FILENAME, removeWhenSourceMissing: true });
+  outputs.push({
+    source: SARIF_FILENAME,
+    destination: customerFileName(args.fileNamePrefix, SARIF_FILENAME),
+    removeWhenSourceMissing: true,
+  });
   const copyOutput = args.copyOutput ?? atomicCopy;
   const surfaced: string[] = [];
   const removedStale: string[] = [];
@@ -218,6 +230,7 @@ export async function surfaceReportOutputs(args: {
       provenance: args.pdfVerification.provenance,
       logger: args.logger,
       copyOutput,
+      fileNamePrefix: args.fileNamePrefix,
       surfaced,
       removedStale,
       warnings,

@@ -21,6 +21,7 @@ import { Value } from 'typebox/value';
 import { captureToolInvocation, decideToolOutcome } from '../../audit/trace.js';
 import type { ProviderFailureCategory } from '../../types/errors.js';
 import { type ModelHost, modelHost } from '../model-host.js';
+import { sastModelKey } from '../model-overrides.js';
 import type { ModelSelection } from '../models.js';
 import type { CapellaAgentErrorName as SharedCapellaAgentErrorName } from '../sast/capella/error-contract.js';
 import { CAPELLA_REPOSITORY_TOOL_NAMES, isCapellaRepositoryTool } from '../sast/capella/tools/repository-tools.js';
@@ -355,7 +356,10 @@ class StandaloneCapellaAgentExecutor implements CapellaAgentExecutor {
     try {
       let selection: ModelSelection;
       try {
-        selection = await raceWithAbort(this.host.resolve(request.role), controller.signal);
+        selection = await raceWithAbort(
+          this.host.resolve(request.role, sastModelKey(request.stage)),
+          controller.signal,
+        );
       } catch (error) {
         if (termination === 'cancellation') throw cancellationError(request.signal);
         if (termination === 'timeout') {

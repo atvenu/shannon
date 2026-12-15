@@ -113,6 +113,22 @@ export SHANNON_AI_MODEL=amazon-bedrock:us.anthropic.claude-opus-4-8
 
 Bedrock uses bearer-token authentication only. IAM access keys, session tokens, assumed roles, and instance profiles are not supported. The model must be enabled in your region.
 
+## Per-agent models
+
+`SHANNON_AI_MODEL_OVERRIDES` runs chosen agents on a different model from the same provider. Each comma-separated entry is `<key>=<model-id>`, with no provider prefix:
+
+```bash
+export SHANNON_AI_MODEL=amazon-bedrock:us.zai.glm-5.3
+export SHANNON_AI_MODEL_OVERRIDES=validate-authentication=us.anthropic.claude-sonnet-5-5,*-exploit=us.anthropic.claude-sonnet-5-5,sast:review=us.anthropic.claude-sonnet-5-5
+```
+
+- **Keys:** a pentest agent name (`pre-recon`, `recon`, `injection-vuln`, …, `authz-exploit`, `miscellaneous-exploit`, `report`), `validate-authentication`, or `sast:<stage>` for an Agentic SAST stage (`architecture`, `threat-model`, `plan`, `research`, `dedupe`, `review`, `critic`, `confirm`, `calibrate`, `export`). `*` matches any text, so `*-exploit` covers every exploit agent.
+- **Order:** the first matching entry wins. Agents no entry matches run on `SHANNON_AI_MODEL`.
+- **Checks:** preflight rejects a key that matches nothing, finds each override model in the catalogue, and sends it one test request.
+- **Cost:** each agent's cost is priced on the model it ran.
+
+Sub-agents that an agent starts with its `task` tool use that agent's model. The cyber-access check and reconciliation enrichment always use `SHANNON_AI_MODEL`. In `config.toml`, the setting is `core.model_overrides`.
+
 ## Custom base URL
 
 `SHANNON_AI_BASE_URL` routes model traffic through a proxy or LLM gateway instead of the provider's default endpoint — an LLM gateway such as LiteLLM, a regional endpoint, or any other host you choose. It is a plain endpoint override: it changes only *where* requests go. The provider half of `SHANNON_AI_MODEL` still decides which credential is sent and which API dialect is spoken, and that is unchanged by the base URL.

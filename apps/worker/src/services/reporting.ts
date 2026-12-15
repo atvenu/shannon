@@ -10,6 +10,12 @@ import type { ActivityLogger } from '../types/activity-logger.js';
 import { ErrorCode } from '../types/errors.js';
 import type { ReconciliationClass } from '../types/reconciliation.js';
 import { PentestError } from './error-handling.js';
+import {
+  exclusionsForQueue,
+  queueEntryIds,
+  queueFullyExcluded,
+  renderExcludedEvidenceSection,
+} from './exploit-approval.js';
 import { renderExploitDeliverable } from './exploit-renderer.js';
 import { readCommittedFile } from './git-manager.js';
 import { surfaceReportOutputs } from './report-output-surface.js';
@@ -66,7 +72,23 @@ export interface AssembleFinalReportOptions {
   readonly participatingClasses?: readonly ReconciliationClass[];
   /** Classes already known to have failed during analysis-only findings rendering. */
   readonly knownFailedClasses?: readonly ReconciliationClass[];
+  /** Finding IDs excluded at the pre-exploitation review (every ID, on a rejection). */
+  readonly reviewerExcludedIds?: readonly string[];
 }
+
+/** IDs in a class's committed reconciled queue, or null when it is absent or unreadable. */
+async function readCommittedQueueIds(dir: string, vulnerabilityClass: ReconciliationClass): Promise<string[] | null> {
+  const queueRead = await readCommittedFile(dir, `${vulnerabilityClass}_exploitation_queue.json`);
+  if (queueRead.state !== 'present') return null;
+  try {
+    return queueEntryIds(JSON.parse(queueRead.contents) as unknown);
+  } catch {
+    return null;
+  }
+}
+
+const EMPTY_QUEUE_BANNER = '*No vulnerabilities were available in the queue for exploitation.*';
+const FULLY_EXCLUDED_BANNER = '*Every queued finding was excluded at the pre-exploitation review and was not tested.*';
 
 export interface AssembleFinalReportResult {
   readonly content: string;
@@ -78,26 +100,24 @@ export interface AssembleFinalReportResult {
  * disappeared. The committed reconciled queue is authoritative across retries and resume; the
  * workflow's in-memory skipped-agent list is not.
  */
-async function renderCommittedEmptyClass(dir: string, vulnerabilityClass: ReconciliationClass): Promise<string | null> {
-  const queueRead = await readCommittedFile(dir, `${vulnerabilityClass}_exploitation_queue.json`);
-  if (queueRead.state !== 'present') return null;
+async function renderCommittedEmptyClass(
+  dir: string,
+  vulnerabilityClass: ReconciliationClass,
+  excludedIds: readonly string[],
+): Promise<string | null> {
+  const queueIds = await readCommittedQueueIds(dir, vulnerabilityClass);
+  if (queueIds === null) return null;
+  if (queueIds.length === 0) return renderExploitDeliverable(vulnerabilityClass, [], new Map());
 
-  let queue: unknown;
-  try {
-    queue = JSON.parse(queueRead.contents) as unknown;
-  } catch {
-    return null;
+  // The reviewer kept every finding in this class out of exploitation, so no exploit agent ran
+  // and no evidence exists. That is a decision, not missing evidence.
+  if (queueFullyExcluded(queueIds, excludedIds)) {
+    return (
+      renderExploitDeliverable(vulnerabilityClass, [], new Map()).replace(EMPTY_QUEUE_BANNER, FULLY_EXCLUDED_BANNER) +
+      renderExcludedEvidenceSection(exclusionsForQueue(queueIds, excludedIds))
+    );
   }
-  if (
-    queue === null ||
-    typeof queue !== 'object' ||
-    !Array.isArray((queue as { vulnerabilities?: unknown }).vulnerabilities) ||
-    (queue as { vulnerabilities: unknown[] }).vulnerabilities.length !== 0
-  ) {
-    return null;
-  }
-
-  return renderExploitDeliverable(vulnerabilityClass, [], new Map());
+  return null;
 }
 
 async function assembleFinalReportInternal(
@@ -124,6 +144,7 @@ async function assembleFinalReportInternal(
   const dir = deliverablesDir(sourceDir, deliverablesSubdir);
   const sections: string[] = [];
   const failedClassSet = new Set(options.knownFailedClasses ?? []);
+  const excludedIds = options.reviewerExcludedIds ?? [];
 
   for (const file of deliverableFiles) {
     if (failedClassSet.has(file.vulnerabilityClass)) {
@@ -142,7 +163,10 @@ async function assembleFinalReportInternal(
             throw new Error('committed artifact is corrupt');
           }
           if (committed.state === 'present') {
-            sections.push(committed.contents);
+            // Renumbering rebuilds evidence from the collector, so exclusions are listed here.
+            const queueIds = excludedIds.length > 0 ? await readCommittedQueueIds(dir, file.vulnerabilityClass) : null;
+            const excludedSection = renderExcludedEvidenceSection(exclusionsForQueue(queueIds ?? [], excludedIds));
+            sections.push(committed.contents + excludedSection);
             logger.info(`Added ${file.name} section from ${candidate}`);
             added = true;
             break;
@@ -165,7 +189,7 @@ async function assembleFinalReportInternal(
       }
     }
     if (!added && options.exploit === true && !failedClassSet.has(file.vulnerabilityClass)) {
-      const emptyClassSection = await renderCommittedEmptyClass(dir, file.vulnerabilityClass);
+      const emptyClassSection = await renderCommittedEmptyClass(dir, file.vulnerabilityClass, excludedIds);
       if (emptyClassSection !== null) {
         sections.push(emptyClassSection);
         logger.info(`Added ${file.name} section from its committed empty exploitation queue`);

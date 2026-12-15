@@ -1,4 +1,5 @@
-import { defineQuery, defineSignal } from '@temporalio/workflow';
+import { defineQuery, defineSignal, defineUpdate } from '@temporalio/workflow';
+import { EXPLOIT_APPROVAL_UPDATE } from '../services/exploit-approval.js';
 
 export type { AgentMetrics } from '../types/metrics.js';
 
@@ -218,8 +219,35 @@ export interface PipelineState {
   /** Ordered durable degradation reasons with derived safe messages; empty for a full success. */
   partialReasons: PartialReasonView[];
   reportProgress?: ReportProgress;
+  /** Pre-exploitation review gate. Absent when no class had anything to exploit. */
+  exploitApproval?: ExploitApprovalState;
   summary: PipelineSummary | null;
 }
+
+/**
+ * Where the pre-exploitation gate stands. `packetFile` is the review packet's name inside the
+ * run's internal directory (and, with `-o`, the customer output directory).
+ */
+export interface ExploitApprovalState {
+  status: 'awaiting' | 'approved' | 'rejected';
+  findingCount: number;
+  packetFile: string;
+  excludedIds: string[];
+  reviewer?: string;
+  decidedAt?: number;
+}
+
+/** What the CLI sees back once the gate accepted its decision. */
+export interface ExploitApprovalAck {
+  approved: boolean;
+  excludedIds: string[];
+}
+
+/**
+ * Sent by `shannon approve` / `shannon reject`. Typed `unknown` because it crosses a process
+ * boundary from a separately built CLI; the validator normalizes it before the handler runs.
+ */
+export const exploitApproval = defineUpdate<ExploitApprovalAck, [unknown]>(EXPLOIT_APPROVAL_UPDATE);
 
 // Extended state returned by getProgress query (includes computed fields)
 export interface PipelineProgress extends PipelineState {

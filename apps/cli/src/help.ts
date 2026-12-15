@@ -96,6 +96,23 @@ const COMMAND_HELP: Readonly<Record<string, CommandHelp>> = {
     usage: ['setup'],
     description: 'Configure provider credentials interactively (npx mode only).',
   },
+  approve: {
+    usage: ['approve [<workspace>] [--exclude ID,ID] [--reviewer <name>]'],
+    description:
+      'Approve a scan waiting at the pre-exploitation review gate. Read the review packet first; `status` shows its path. Excluded findings are not exploited and still appear in the report.',
+    options: [
+      ['--exclude <ids>', 'Finding IDs to keep out of exploitation, comma-separated'],
+      ['--reviewer <name>', 'Recorded with the decision'],
+    ],
+    examples: ['approve q1-audit', 'approve q1-audit --exclude INJ-02,XSS-01 --reviewer appsec'],
+  },
+  reject: {
+    usage: ['reject [<workspace>] [--reviewer <name>]'],
+    description:
+      'Reject exploitation for a scan waiting at the review gate. Every finding is skipped; the scan still writes its analysis report.',
+    options: [['--reviewer <name>', 'Recorded with the decision']],
+    examples: ['reject q1-audit'],
+  },
   version: {
     usage: ['version [--json]'],
     description: 'Show the version. With --json, prints the version and mode as a machine-readable object.',
